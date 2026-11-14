@@ -18,18 +18,12 @@ from .cache import get_cache
 from .paper import Paper, normalize_title
 from .quality import QualityAssessment
 from .schema import SCHEMA_VERSION, PaperExtraction, PropertyClaim, PropertyDetail, ValueSource
-from .units import to_canonical
+from .units import POSITIVE_PROPERTIES, significant, to_canonical
 
 MAX_CLAIMS_PER_PAPER = 10
 # Values within this tolerance count as the same measurement (rounding, slightly different conditions).
 RELATIVE_TOLERANCE = 0.02
 ABSOLUTE_TOLERANCE = {"C": 1.0}  # temperatures near 0 °C need an absolute tolerance
-# Everything except temperatures in °C and logP must be positive.
-MUST_BE_POSITIVE = {
-    "molecular_mass", "critical_pressure", "density", "vapor_pressure", "enthalpy_of_vaporization",
-    "heat_capacity", "dielectric_constant", "refractive_index", "viscosity", "surface_tension",
-    "diffusion_coefficient", "water_solubility",
-}
 
 EXTRACTION_PROMPT = """\
 Extract measured or reported physical and chemical properties of the pure molecule \
@@ -101,7 +95,7 @@ def is_about_molecule(claim: PropertyClaim, molecule: str, title: str) -> bool:
 
 def is_plausible(claim: PropertyClaim) -> bool:
     """Reject values that can't be physically right, such as a negative density."""
-    if claim.property in MUST_BE_POSITIVE and claim.value <= 0:
+    if claim.property in POSITIVE_PROPERTIES and claim.value <= 0:
         return False
     return True
 
@@ -158,7 +152,7 @@ def aggregate_values(
         else:
             confidence = "medium"
         details[prop] = PropertyDetail(
-            value=round(statistics.median(s.value for s in sources), 6),
+            value=significant(statistics.median(s.value for s in sources)),
             unit=sources[0].unit,
             confidence=confidence,
             conflict=conflict,

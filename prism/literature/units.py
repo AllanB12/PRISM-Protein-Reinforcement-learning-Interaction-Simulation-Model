@@ -30,6 +30,13 @@ CANONICAL_UNITS: dict[str, str] = {
     "water_solubility": "g/L",
 }
 
+# Everything except temperatures in °C and logP must be positive.
+POSITIVE_PROPERTIES = {
+    "molecular_mass", "critical_pressure", "density", "vapor_pressure", "enthalpy_of_vaporization",
+    "heat_capacity", "dielectric_constant", "refractive_index", "viscosity", "surface_tension",
+    "diffusion_coefficient", "water_solubility",
+}
+
 # For each standard unit: accepted spellings (after _clean) -> function converting to it.
 _CONVERSIONS: dict[str, dict[str, callable]] = {
     "C": {"c": lambda v: v, "degc": lambda v: v, "k": lambda v: v - 273.15,
@@ -37,6 +44,7 @@ _CONVERSIONS: dict[str, dict[str, callable]] = {
     "g/mol": {"g/mol": lambda v: v, "gmol-1": lambda v: v, "da": lambda v: v, "amu": lambda v: v,
               "u": lambda v: v, "kg/mol": lambda v: v * 1000, "kda": lambda v: v * 1000},
     "g/cm3": {"g/cm3": lambda v: v, "gcm-3": lambda v: v, "g/ml": lambda v: v, "gml-1": lambda v: v,
+              "g/cucm": lambda v: v, "g/cc": lambda v: v,
               "kg/m3": lambda v: v / 1000, "kgm-3": lambda v: v / 1000, "kg/l": lambda v: v,
               "g/l": lambda v: v / 1000},
     "kPa": {"kpa": lambda v: v, "pa": lambda v: v / 1000, "mpa": lambda v: v * 1000,
@@ -50,7 +58,8 @@ _CONVERSIONS: dict[str, dict[str, callable]] = {
                   "jmol-1k-1": lambda v: v, "j/(k*mol)": lambda v: v, "cal/(mol*k)": lambda v: v * 4.184,
                   "cal/molk": lambda v: v * 4.184},
     "D": {"d": lambda v: v, "debye": lambda v: v},
-    "mPa*s": {"mpa*s": lambda v: v, "mpas": lambda v: v, "cp": lambda v: v, "pa*s": lambda v: v * 1000,
+    "mPa*s": {"mpa*s": lambda v: v, "mpas": lambda v: v, "mpa.s": lambda v: v, "cp": lambda v: v,
+              "centipoise": lambda v: v, "pa*s": lambda v: v * 1000, "pa.s": lambda v: v * 1000,
               "pas": lambda v: v * 1000},
     "mN/m": {"mn/m": lambda v: v, "mnm-1": lambda v: v, "dyn/cm": lambda v: v, "n/m": lambda v: v * 1000},
     "cm2/s": {"cm2/s": lambda v: v, "cm2s-1": lambda v: v, "m2/s": lambda v: v * 1e4, "m2s-1": lambda v: v * 1e4},
@@ -78,4 +87,9 @@ def to_canonical(prop: str, value: float, unit: str) -> tuple[float, str]:
     convert = table.get(u) or table.get(u.replace("*", ""))
     if convert is None:
         return value, unit
-    return round(convert(value), 6), target
+    return significant(convert(value)), target
+
+
+def significant(value: float, digits: int = 6) -> float:
+    """Round to significant figures, so tiny values (e.g. 3.4e-6 kPa) aren't rounded to 0."""
+    return float(f"{value:.{digits}g}")

@@ -4,8 +4,8 @@ Two outputs per molecule:
   * MoleculeProperties - the compact format the Orchestrator uses:
         {"molecule": {"name": "Ethanol", "smiles": "CCO"},
          "properties": {"boiling_point": {"value": 78.37, "unit": "C"}, ...}}
-  * MoleculeReport - the details behind it: every value found, its source papers and
-    quoted evidence, confidence, conflicts, the papers searched, gaps and warnings.
+  * MoleculeReport - the details behind it: every value found, its source (PubChem or a paper),
+    the original text or quoted evidence, confidence, conflicts, papers searched, gaps and warnings.
 
 See docs/literature_agent.md. Bump SCHEMA_VERSION on any breaking change so consumers
 (and cached extractions) can tell versions apart.
@@ -17,7 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "2.1"
 
 # Fixed property names keep keys consistent across molecules and runs.
 PropertyName = Literal[
@@ -79,15 +79,16 @@ class MoleculeProperties(BaseModel):
 # ---- Detailed output (sources and confidence behind every value) -----------------
 
 class ValueSource(BaseModel):
+    source: Literal["pubchem", "literature"] = "literature"
     title: str
     link: str | None = None
     year: int | None = None
-    venue: str | None = None
-    quality_tier: str
+    venue: str | None = Field(None, description="Journal, or the database PubChem took the value from (e.g. HSDB)")
+    quality_tier: str = Field(description='Paper quality tier, or "database" for PubChem')
     value: float
     unit: str
     conditions: str | None = None
-    evidence: str
+    evidence: str = Field(description="The quoted sentence (literature) or the original PubChem text")
 
 
 class PropertyDetail(BaseModel):
@@ -95,8 +96,10 @@ class PropertyDetail(BaseModel):
     unit: str
     confidence: Literal["high", "medium", "low"]
     conflict: bool = Field(False, description="True if papers report clearly different values")
-    sources: list[ValueSource] = Field(description="Papers supporting the chosen value")
-    other_values: list[ValueSource] = Field(default_factory=list, description="Papers reporting different values")
+    sources: list[ValueSource] = Field(description="Entries supporting the chosen value")
+    other_values: list[ValueSource] = Field(
+        default_factory=list, description="Entries with different values, e.g. measured at other temperatures"
+    )
 
 
 class PaperSummary(BaseModel):
@@ -121,8 +124,9 @@ class MoleculeReport(BaseModel):
     molecule: Molecule
     generated_at: str
     model: str
+    pubchem_cid: int | None = None
     properties: dict[str, PropertyDetail] = Field(default_factory=dict)
-    papers: list[PaperSummary] = Field(default_factory=list)
+    papers: list[PaperSummary] = Field(default_factory=list, description="Papers searched (only for gaps PubChem left)")
     gaps: list[str] = Field(default_factory=list, description="Properties with no value found")
     warnings: list[str] = Field(default_factory=list, description="Source failures or other caveats")
 

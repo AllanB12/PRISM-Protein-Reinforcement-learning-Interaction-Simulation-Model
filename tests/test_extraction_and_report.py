@@ -105,7 +105,7 @@ def test_build_report_produces_requested_format(monkeypatch):
     llm = FakeLLM(PaperExtraction(about_molecule=True, smiles="CCO", claims=[
         claim("density", 0.789, "g/cm3", "density of pure ethanol as 0.789 g/cm3"),
     ]))
-    report = report_module.build_molecule_report("Ethanol", llm=llm, model="fake")
+    report = report_module.build_molecule_report("Ethanol", llm=llm, model="fake", use_pubchem=False)
     compact = json.loads(report.summary().model_dump_json())
 
     assert compact == {
