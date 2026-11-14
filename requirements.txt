@@ -3,6 +3,7 @@ langchain-ollama>=1.1  # local open-source models (default)
 pydantic>=2
 requests>=2.32  # Europe PMC and Semantic Scholar APIs (free)
 python-dotenv>=1.0
+chromadb>=1.5  # molecule property database (molecule_database.py)
 scholarly>=1.7  # free Google Scholar search
 bibtexparser<2  # scholarly is incompatible with bibtexparser 2.x
 # Optional, paid: langchain-anthropic>=1.7 to use claude-* models

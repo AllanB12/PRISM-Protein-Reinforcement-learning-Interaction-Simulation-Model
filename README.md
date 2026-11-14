@@ -2,38 +2,45 @@
 
 ## Literature Review Agent (`prism/literature`)
 
-Given a small molecule, the agent searches the research literature, grades each paper's
-quality, reads the best abstracts, and extracts the molecule's physical properties. In the
-architecture diagram, this is the Literature Review Agent that sends properties to the
-Orchestrator.
+Given a small molecule, the agent finds its SMILES and physical properties. It takes
+measured values from [PubChem](https://pubchem.ncbi.nlm.nih.gov), then searches the
+research literature for any properties PubChem doesn't have. In the architecture diagram,
+this is the Literature Review Agent that sends properties to the Orchestrator.
 
-Output (`ethanol.json`):
+Output (`ethanol.json`, trimmed; ethanol gets 14 properties):
 
 ```json
 {
     "molecule": {
-        "name": "Ethanol",
+        "name": "ethanol",
         "smiles": "CCO"
     },
     "properties": {
         "molecular_mass": {"value": 46.07, "unit": "g/mol"},
-        "boiling_point": {"value": 78.37, "unit": "C"},
-        "density": {"value": 0.789, "unit": "g/cm3"}
+        "boiling_point": {"value": 78.24, "unit": "C"},
+        "density": {"value": 0.7893, "unit": "g/cm3"},
+        "viscosity": {"value": 1.074, "unit": "mPa*s"}
     }
 }
 ```
 
-A second file (`ethanol.details.json`) records where every value came from: the source
-papers, the quoted sentence, a confidence level, any disagreeing values, and the papers
-that were searched.
+A second file (`ethanol.details.json`) records where every value came from: PubChem (with
+its original source, e.g. CRC Handbook or HSDB, and the original text) or a paper (with the
+quoted sentence). It also gives a confidence level and values measured at other conditions.
 
-Everything is free. The paper databases have free APIs, and the language model (Qwen3 14B)
-runs locally through [Ollama](https://ollama.com).
+Everything is free. PubChem and the paper databases have free APIs, and the language model
+(Qwen3 14B) runs locally through [Ollama](https://ollama.com).
 
-> **Current limitation:** values come only from paper abstracts, and abstracts rarely restate
-> textbook properties of common molecules. In testing, ethanol returned **no** properties and
-> no SMILES. Missing values are left out rather than guessed. See
-> [Known limitations](#known-limitations).
+| Molecule (MD17) | Properties found from PubChem |
+|---|---|
+| ethanol, benzene | 14 |
+| toluene | 12 |
+| naphthalene | 11 |
+| water | 10 |
+| aspirin | 7 |
+| uracil, malonaldehyde | 3–4 |
+
+Missing values are left out rather than guessed.
 
 ### Setup
 
@@ -59,7 +66,13 @@ need to activate the virtual environment (PowerShell often blocks the activate s
 # Extract properties -> ethanol.json (your format) + ethanol.details.json (sources)
 .venv\Scripts\python -m prism.literature "ethanol" --report --out ethanol.json
 
-# Add an extra search topic
+# PubChem only: ~10 seconds, no Ollama needed
+.venv\Scripts\python -m prism.literature "ethanol" --report --pubchem-only --out ethanol.json
+
+# Also save to the molecule property database (molecule_db/) for the LLM front end
+.venv\Scripts\python -m prism.literature "ethanol" --report --store
+
+# Add an extra literature search topic
 .venv\Scripts\python -m prism.literature "ethanol" --report --focus "dielectric constant" --out ethanol.json
 
 # List the papers found, sorted into recommended / use with caution / not recommended
@@ -69,11 +82,12 @@ need to activate the virtual environment (PowerShell often blocks the activate s
 .venv\Scripts\python examples\orchestrator_stub.py "What are the boiling point and density of ethanol?"
 ```
 
-A report takes about 2–4 minutes the first time. Repeat runs are faster because searches and
-extractions are cached. Generated `.json` files in the project root are git-ignored.
+A full report takes about 1–2 minutes the first time, mostly for the literature search.
+Repeat runs are faster because PubChem lookups, searches and extractions are cached.
+Generated `.json` files in the project root are git-ignored.
 
-Options: `--model qwen3:8b`, `--thinking` (turns on the model's thinking mode, slower),
-`--no-cache` (fetch everything fresh).
+Options: `--pubchem-only`, `--no-pubchem` (literature only), `--model qwen3:8b`,
+`--thinking` (turns on the model's thinking mode, slower), `--no-cache` (fetch everything fresh).
 
 From Python, or as a tool for another LangChain agent:
 
@@ -104,14 +118,24 @@ standard unit shown, so K becomes °C and kg/m³ becomes g/cm³.
 | `vapor_pressure` | kPa | `surface_tension` | mN/m |
 | `water_solubility` | g/L | `diffusion_coefficient` | cm2/s |
 
-Only properties found in the literature appear in the output. The rest are listed under
-`gaps` in the details file.
+Only properties that were found appear in the output. The rest are listed under `gaps` in
+the details file.
 
 ### How it works
 
+**1. PubChem** (`pubchem.py`). This step looks up the SMILES, the molecular mass, and the
+measured values PubChem collects from curated sources (CRC Handbook, HSDB, NTP…). PubChem
+stores these as text, often several per property ("0.7893 g/cu cm at 20 °C", "0.79 at
+68 °F"). Each one is parsed and converted, and the value measured closest to room
+temperature is chosen. Bounds ("greater than 100 mg/mL"), zero readings ("0 mmHg (approx)")
+and decomposition temperatures are skipped. If PubChem has no measured logP, its computed
+XLogP3 estimate is used at medium confidence.
+
+**2. Literature, only for properties PubChem lacks:**
+
 | Step | Module | What it does |
 |---|---|---|
-| Search | `europepmc.py`, `scholar.py`, `search.py` | Searches Europe PMC and Google Scholar from several angles (thermophysical properties, density/viscosity, boiling point/vapor pressure, molecular dynamics) and merges duplicates |
+| Search | `europepmc.py`, `scholar.py`, `search.py` | Searches Europe PMC and Google Scholar for each missing property (or broader angles if many are missing) and merges duplicates |
 | Enrich | `semantic_scholar.py` | Adds full journal names and publication types. Optional, because the free tier is often rate-limited |
 | Grade | `quality.py` | Scores each paper 0–100 with reasons: citations per year, journal reputation, preprint/conference/predatory status, retractions. Retracted and predatory papers are never read |
 | Extract | `extraction.py` | The local model reads one abstract at a time and reports values with a quoted sentence |
@@ -124,20 +148,24 @@ Confidence in the details file:
 
 | Confidence | Meaning |
 |---|---|
-| **high** | 2 or more papers agree, at least one of them recommended |
-| **medium** | One recommended paper |
+| **high** | PubChem: 2 or more entries agree. Literature: 2 or more papers agree, at least one recommended |
+| **medium** | PubChem: a single entry, or the computed XLogP3. Literature: one recommended paper |
 | **low** | Only lower-quality papers (preprints, unknown journals), or papers disagree |
 
 ### Known limitations
 
-- **Sparse results for common molecules.** Abstracts usually describe what a paper *does* with
-  a molecule, not its basic properties. A database such as PubChem (free) would fill the
-  `molecule` block and the common properties reliably. That is the planned next step.
-- **SMILES is usually `null`.** It's only filled in if a SMILES string appears in an abstract.
+- **Some properties are rarely found.** PubChem has no heat capacity, dipole moment,
+  dielectric constant or diffusion coefficient for most molecules. The literature step looks
+  for them, but abstracts rarely state them (it found none for ethanol).
+- **Temperature-dependent values** (vapor pressure, density…) are taken as close to room
+  temperature as PubChem offers. Check `conditions` in the details file. For example,
+  ethanol's vapor pressure is from a measurement at 19 °C.
+- **Less common molecules** have fewer PubChem entries (uracil, malonaldehyde: 3–4
+  properties). Molecules PubChem doesn't know fall back to the literature only.
 - **Google Scholar blocks quickly.** After a search or two it asks for a CAPTCHA. The agent
-  then skips it and relies on Europe PMC.
+  then skips it and relies on Europe PMC, which is biomedical and has limited physical
+  chemistry coverage.
 - **Semantic Scholar is rate-limited** without a free API key (`SEMANTIC_SCHOLAR_API_KEY`).
-- **Europe PMC is biomedical**, so physical chemistry coverage is limited.
 
 ### Testing
 
@@ -156,3 +184,54 @@ Confidence in the details file:
 | `SEMANTIC_SCHOLAR_API_KEY` | none | Free key that makes Semantic Scholar reliable |
 | `PRISM_CACHE_PATH` | `.cache/literature.sqlite` | `off` disables the cache |
 | `PRISM_CACHE_TTL_DAYS` | `30` | How long cached results stay valid |
+
+## LLM Front End (`prism/llm`)
+
+A chat interface for exploring PRISM's data in plain language, using the local Qwen3 model.
+In the architecture diagram, this is the LLM reading both databases:
+
+- **Simulation Database:** the runs written by the RL simulation agent (`storage.store_run`
+  in `PRISM_slim/`).
+- **Molecule property database:** Allan's `molecule_database.py` (Chroma), filled by the
+  Literature Review Agent. If you ask about a molecule that isn't stored yet, the chat looks
+  it up through the Literature Review Agent (PubChem, about 10 seconds) and stores it.
+
+```powershell
+# Interactive chat over real runs (the file written by `prism.py run --db runs.sqlite`)
+.venv\Scripts\python -m prism.llm --db runs.sqlite
+
+# One question
+.venv\Scripts\python -m prism.llm --db runs.sqlite --ask "Which run was the cheapest?"
+
+# No real runs yet? Create clearly labeled sample runs in the same format and try it
+.venv\Scripts\python scripts\make_sample_runs.py
+.venv\Scripts\python -m prism.llm --db sample_runs.sqlite
+```
+
+Options: `--molecules PATH` (molecule database folder, default `molecule_db`),
+`--no-molecules`. The chat still works without a runs database, for molecule questions only.
+The first molecule lookup downloads Chroma's embedding model (about 80 MB).
+
+Example questions: "What runs do we have?", "Which aspirin run was more accurate, and what
+did it cost?", "Did anything go wrong in the water run? When?", "We ran a simulation of
+ethanol. How did it go, and what's its viscosity?", "What's the boiling point of toluene?"
+
+How it works:
+
+| Part | Module | What it does |
+|---|---|---|
+| Data | `data.py` | Read-only access to the runs database. Computes the same summary as `storage.export_run` (a test checks they match), plus max force error, first unsafe step, method switches and mean reward. Never returns coordinates. Molecule names match with or without the dataset prefix (`ethanol` = `md17/ethanol`) |
+| Molecules | `prism/molecule_store.py` | Reads and writes the molecule property database; shared with the literature agent's `--store` |
+| Tools | `agent.py` | Simulation: `list_simulation_runs`, `get_simulation_run`, `get_simulation_steps` (up to 50 steps per call), `compare_simulation_runs`. Molecules: `list_stored_molecules`, `get_molecule_properties`, `research_molecule_properties` |
+| Grounding | `grounding.py` | Every number in an answer must match the data it looked up (allowing for rounding and percentages). If not, the model is asked to rewrite once; numbers still unverified are flagged under the answer |
+| Caveats | `agent.py` | Whenever simulation data is used, the simulator's warnings (high method is an ML proxy, not DFT; costs are assumed units) are added by code, not left to the model |
+
+The database's `search_similar` (cosine similarity between molecules) is **not** given to the
+chat yet. It compares values as text embeddings, so every molecule scores about 0.99 against
+every other (benzene vs ethanol 0.988, benzene vs toluene 0.987). Comparing normalized
+numeric property vectors would make it meaningful.
+
+The first answer takes about 30–40 seconds while the model loads onto the GPU; later answers
+take a few seconds. The chat keeps only questions and answers between turns, not raw data,
+so long conversations fit in the model's context window. Database files (`*.sqlite`) are
+git-ignored.

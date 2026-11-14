@@ -26,6 +26,10 @@ def main() -> None:
     parser.add_argument("--model", help="Ollama model name (default: PRISM_MODEL or qwen3:14b)")
     parser.add_argument("--thinking", action="store_true", help="Enable the model's thinking mode (slower)")
     parser.add_argument("--no-cache", action="store_true", help="Ignore and don't write the local cache")
+    parser.add_argument("--pubchem-only", action="store_true", help="Skip the literature search (fast, no Ollama needed)")
+    parser.add_argument("--no-pubchem", action="store_true", help="Use the literature only")
+    parser.add_argument("--store", nargs="?", const="molecule_db", metavar="PATH",
+                        help="Also save --report output to the molecule database (default folder: molecule_db)")
     args = parser.parse_args()
 
     if args.no_cache:
@@ -46,7 +50,10 @@ def main() -> None:
         # Progress from our pipeline only; scholarly and the HTTP client are very chatty.
         logging.basicConfig(level=logging.WARNING, format="%(message)s")
         logging.getLogger("prism").setLevel(logging.INFO)
-        report = build_molecule_report(args.query, args.focus, model=model)
+        report = build_molecule_report(
+            args.query, args.focus, model=model,
+            use_pubchem=not args.no_pubchem, use_literature=not args.pubchem_only,
+        )
         output = report.summary().model_dump_json(indent=4)
         if args.out:
             details = args.out.with_name(f"{args.out.stem}.details.json")
@@ -55,6 +62,11 @@ def main() -> None:
             print(f"Wrote {len(report.properties)} properties to {args.out} (sources in {details})")
         else:
             print(output)
+        if args.store:
+            from prism.molecule_store import MoleculeStore
+
+            MoleculeStore(args.store).save(report.summary().model_dump())
+            print(f"Saved {report.molecule.name} to the molecule database in {args.store}")
     else:
         from .agent import research_molecule
 
