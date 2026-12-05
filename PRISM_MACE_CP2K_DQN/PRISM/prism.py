@@ -83,6 +83,8 @@ def train_mace(cfg: dict, family: str):
         f"--forces_weight={opts['forces_weight']}", "--default_dtype=float32",
         f"--device={resolve_device(cfg['device'])}", f"--seed={cfg['seed']}",
         "--ema", "--ema_decay=0.99", "--amsgrad",
+        # Resume from build/checkpoints after a cluster time limit or preemption.
+        "--restart_latest",
     ]
     # Keep the held-out test dataset out of model training entirely.
     if family == "mdcath":
