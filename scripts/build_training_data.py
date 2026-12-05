@@ -1,10 +1,9 @@
 """Compile the RL simulation agent's training data (mdCATH + SPICE) into the DATAPATH layout.
 
-The simulator (PRISM_MD17_MD22_Water_CUDA/PRISM_slim/prism.py) reads one NPZ per molecule at
-    <root>/<family>/<molecule>/<size>/train/nequip_npz.npz
+The simulator (PRISM_MACE_CP2K_DQN/PRISM, dataset.py) reads one NPZ per molecule at
+    <root>/<family>/<molecule>/full/<train|test>/nequip_npz.npz
 with z[N], R[M,N,3] in Angstrom, F[M,N,3] in eV/Angstrom and E[M] in eV. This script writes
-mdCATH protein domains and SPICE molecules into that layout, next to the existing MD17, MD22 and
-water folders, so `prism.py train --root <root>` picks them up.
+mdCATH protein domains and SPICE molecules into that layout.
 
   mdCATH  (huggingface.co/datasets/compsciencelab/mdCATH, CC BY 4.0)
       Protein domains, 5 temperatures x 5 replicas, a frame every 1 ns, classical forces.
@@ -21,7 +20,8 @@ folder that `prism.py` never trains on, for the generalization experiment.
 
   python scripts/build_training_data.py --plan                       # what would be built
   python scripts/build_training_data.py --limit 3 --no-spice         # small trial
-  python scripts/build_training_data.py                              # full build (~600 GB)
+  python scripts/build_training_data.py                              # full build (~530 GB)
+  python scripts/build_training_data.py --frame-stride 10            # every protein, 1 frame in 10 (~53 GB)
 """
 
 from __future__ import annotations
@@ -104,37 +104,45 @@ def mdcath_plan(raw: Path, budget_gb: float, max_atoms: int | None) -> list[dict
     return plan
 
 
-def convert_mdcath(h5_path: Path, domain: str) -> dict[str, np.ndarray]:
-    """All temperatures and replicas of one domain, concatenated in (temperature, replica) order."""
+def convert_mdcath(h5_path: Path, domain: str, stride: int = 1) -> dict[str, np.ndarray]:
+    """All temperatures and replicas of one domain, concatenated in (temperature, replica) order.
+
+    stride keeps every stride-th frame of each trajectory (frames 0, stride, 2*stride, ...), so
+    every temperature and replica stays represented. source_frame records each kept frame's
+    index within its own trajectory.
+    """
     with h5py.File(h5_path) as h:
         g = h[domain]
         z = g["z"][()].astype(np.int64)
         trajectories = [(int(t), int(r)) for t in g if t.isdigit() for r in g[t] if r.isdigit()]
         trajectories.sort()
-        counts = [g[str(t)][str(r)]["coords"].shape[0] for t, r in trajectories]
+        lengths = [g[str(t)][str(r)]["coords"].shape[0] for t, r in trajectories]
+        counts = [len(range(0, n, stride)) for n in lengths]
         total = sum(counts)
         R = np.empty((total, len(z), 3), np.float32)
         F = np.empty((total, len(z), 3), np.float32)
         temperature = np.empty(total, np.int16)
         replica = np.empty(total, np.int8)
+        source_frame = np.empty(total, np.int32)
         i = 0
-        for (t, r), n in zip(trajectories, counts):
+        for (t, r), n, length in zip(trajectories, counts, lengths):
             traj = g[str(t)][str(r)]
             assert traj["coords"].attrs.get("unit") == "Angstrom", "unexpected coordinate unit"
             assert traj["forces"].attrs.get("unit") == "kcal/mol/Angstrom", "unexpected force unit"
-            R[i:i + n] = traj["coords"][()]
-            F[i:i + n] = traj["forces"][()]
+            R[i:i + n] = traj["coords"][::stride]
+            F[i:i + n] = traj["forces"][::stride]
             temperature[i:i + n], replica[i:i + n] = t, r
+            source_frame[i:i + n] = np.arange(0, length, stride)
             i += n
     F *= KCAL_PER_MOL_TO_EV
     if int(z.max()) > MAX_Z or not (np.isfinite(R).all() and np.isfinite(F).all()):
         raise ValueError("unsupported element or non-finite values")
     return {"z": z, "R": R, "F": F, "E": np.zeros(total, np.float32),
-            "temperature_K": temperature, "replica": replica}
+            "temperature_K": temperature, "replica": replica, "source_frame": source_frame}
 
 
 def build_mdcath(root: Path, raw: Path, plan: list[dict], test_fraction: float,
-                 keep_raw: bool, workers: int) -> list[dict]:
+                 keep_raw: bool, workers: int, stride: int = 1) -> list[dict]:
     from huggingface_hub import hf_hub_download
 
     def one(item: dict) -> dict:
@@ -144,13 +152,13 @@ def build_mdcath(root: Path, raw: Path, plan: list[dict], test_fraction: float,
             return {**item, "split": done.parent.name, "status": "existing"}
         h5 = Path(hf_hub_download(MDCATH_REPO, f"data/mdcath_dataset_{domain}.h5",
                                   repo_type="dataset", local_dir=raw))
-        arrays = convert_mdcath(h5, domain)
+        arrays = convert_mdcath(h5, domain, stride)
         split = split_of(f"mdcath/{domain}", test_fraction)
         size = write_npz(root / "mdcath" / domain / "full" / split, **arrays)
         if not keep_raw:
             h5.unlink()
-        return {**item, "split": split, "frames": int(len(arrays["R"])), "npz_bytes": size,
-                "status": "converted"}
+        return {**item, "split": split, "frames": int(len(arrays["R"])), "frame_stride": stride,
+                "npz_bytes": size, "status": "converted"}
 
     results, written = [], 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -264,24 +272,35 @@ def main() -> None:
     p.add_argument("--no-spice", action="store_true")
     p.add_argument("--keep-raw", action="store_true", help="Keep downloaded mdCATH files")
     p.add_argument("--workers", type=int, default=3, help="Domains downloaded and converted in parallel")
+    p.add_argument("--frame-stride", type=int, default=1,
+                   help="Keep every Nth mdCATH frame of each trajectory (10 cuts ~530 GB to ~53 GB)")
     p.add_argument("--plan", action="store_true", help="Print what would be built, then stop")
     args = p.parse_args()
+    if args.frame_stride < 1:
+        p.error("--frame-stride must be 1 or more")
 
-    free = shutil.disk_usage(args.root.anchor).free
+    # Free space on the filesystem that will hold the data (not the drive root: /course on Wulver).
+    target = args.root
+    while not target.exists():
+        target = target.parent
+    free = shutil.disk_usage(target).free
 
     if not args.no_mdcath:
         plan = mdcath_plan(args.raw / "mdcath", args.mdcath_gb, args.max_atoms)
         if args.limit:
             plan = plan[:args.limit]
-        need = sum(i["bytes"] for i in plan)
-        log(f"mdCATH: {len(plan)} domains, {need / 1e9:.0f} GB, "
+        download = sum(i["bytes"] for i in plan)
+        # Output is about 0.9x the download per frame kept; raw files only exist while converting.
+        need = 0.9 * download / args.frame_stride + 2 * args.workers * max((i["bytes"] for i in plan), default=0)
+        log(f"mdCATH: {len(plan)} domains, {download / 1e9:.0f} GB to download, "
+            f"~{need / 1e9:.0f} GB on disk (frame stride {args.frame_stride}), "
             f"{plan[0]['atoms'] if plan else 0}-{plan[-1]['atoms'] if plan else 0} atoms each; "
-            f"{free / 1e9:.0f} GB free on {args.root.anchor}")
+            f"{free / 1e9:.0f} GB free at {target}")
         if not args.plan:
             if need > free * 0.95:
-                sys.exit("Not enough free disk space for this budget; lower --mdcath-gb.")
+                sys.exit("Not enough free disk space for this budget; lower --mdcath-gb or raise --frame-stride.")
             results = build_mdcath(args.root, args.raw / "mdcath", plan, args.test_fraction,
-                                   args.keep_raw, args.workers)
+                                   args.keep_raw, args.workers, args.frame_stride)
             save_manifest(args.root, "mdcath", {r["domain"]: r for r in results})
     if not args.no_spice and not args.plan:
         h5_path = download_spice(args.raw / "spice")
@@ -290,7 +309,8 @@ def main() -> None:
     elif not args.no_spice:
         log("SPICE: one 37.5 GB download; ~2M conformations, molecules with iodine skipped")
     if not args.plan:
-        log(f"Done. Train with: python prism.py train --root {args.root}")
+        log(f"Done. Check with: python prism.py inspect --family mdcath  (in PRISM_MACE_CP2K_DQN/PRISM, "
+            f"data_root = {args.root})")
 
 
 def save_manifest(root: Path, family: str, entries: dict) -> None:

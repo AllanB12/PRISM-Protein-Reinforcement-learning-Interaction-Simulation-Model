@@ -47,11 +47,13 @@ It must end with `CP2K OK ...` and `Setup OK`.
 Same script and same deterministic selection as the Windows build, so the files and train/test split match.
 
 ```bash
-sbatch wulver/build_data.sbatch          # all of SPICE + the smallest ~50 GB of mdCATH proteins
+sbatch wulver/build_data.sbatch          # all of SPICE + all 1,701 proteins, every 10th frame
 tail -f prism-data.<jobid>.out
 ```
 
-Peak disk use is about 85 GB (the 37.5 GB SPICE download is deleted when it finishes); the result is about 47 GB. Only if `df -h` shows room for it, build the full 530 GB with `sbatch --export=ALL,PRISM_MDCATH_GB=590 wulver/build_data.sbatch`. If it times out, submit it again: it skips everything already written.
+The result is about 58 GB: every protein at all 5 temperatures and replicas, about 1,100 frames each (training samples about 25). Peak disk use is about 95 GB while the 37.5 GB SPICE download exists; it is deleted at the end. It downloads the full 590 GB of mdCATH, so expect 8-12 hours; if it times out, submit it again and it skips everything already written.
+
+Other sizes: `--export=ALL,PRISM_FRAME_STRIDE=1` keeps every frame (~530 GB); `--export=ALL,PRISM_MDCATH_GB=50` builds only the 192 smallest proteins.
 
 ## 4. Train MACE, then the RL agent
 
