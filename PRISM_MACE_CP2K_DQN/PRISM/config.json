@@ -1,0 +1,76 @@
+{
+  "data_root": "D:\\PRISM_data\\DATAPATH",
+  "output_dir": "outputs",
+  "systems_file": "systems.json",
+  "seed": 42,
+  "device": "auto",
+  "data": {
+    "valid_fraction": 0.1,
+    "prepare_molecules_per_split": 200,
+    "prepare_frames_per_molecule": 5,
+    "max_atoms_for_mace": 1200,
+    "collect_molecules_per_split": 2,
+    "collect_steps": 8,
+    "evaluation_molecules": 2,
+    "evaluation_steps": 12
+  },
+  "mace": {
+    "spice": {"backend": "trained", "model_path": "outputs/spice/mace.model", "dtype": "float32"},
+    "mdcath": {"backend": "trained", "model_path": "outputs/mdcath/mace.model", "dtype": "float32"}
+  },
+  "mace_training": {
+    "hidden_irreps": "128x0e + 128x1o",
+    "r_max_A": 5.0,
+    "batch_size": 2,
+    "epochs": 80,
+    "patience": 15,
+    "learning_rate": 0.001,
+    "energy_weight_spice": 1.0,
+    "forces_weight": 10.0
+  },
+  "cp2k": {
+    "command": "",
+    "max_atoms": 80,
+    "xc": "PBE",
+    "basis_set": "DZVP-MOLOPT-SR-GTH",
+    "basis_set_file": "BASIS_MOLOPT",
+    "potential_file": "POTENTIAL",
+    "cutoff_Ry": 400,
+    "max_scf": 100
+  },
+  "chemistry": {
+    "vacuum_margin_A": 8.0,
+    "explicit_assumption": null
+  },
+  "simulation": {
+    "steps": 25,
+    "timestep_fs": 0.25,
+    "temperature_K": 300,
+    "use_source_temperature": true,
+    "max_step_displacement_A": 0.4,
+    "max_force_eV_A": 250.0,
+    "min_pair_distance_A": 0.45
+  },
+  "reward": {
+    "precision_weight": 1.0,
+    "cost_weight": 0.1,
+    "instability_weight": 2.0,
+    "mse_scale": 1.0,
+    "mse_clip": null,
+    "mlff_cost": 0.02,
+    "dft_cost": 1.0
+  },
+  "rl": {
+    "hidden_width": 128,
+    "learning_rate": 0.0001,
+    "batch_size": 128,
+    "gamma": 0.98,
+    "gradient_updates": 2500,
+    "target_update_every": 100,
+    "validate_every": 50,
+    "early_stop_updates": 400,
+    "minimum_improvement": 0.00001,
+    "threshold_force_eV_A": 15.0,
+    "force_scale_eV_A": 10.0
+  }
+}
