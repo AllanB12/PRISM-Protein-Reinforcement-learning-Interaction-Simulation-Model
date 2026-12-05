@@ -5,7 +5,7 @@ Everything runs from `PRISM_MACE_CP2K_DQN/PRISM` inside your course directory. S
 | Job | Partition | Resources | Time limit set |
 |---|---|---|---|
 | `build_data.sbatch` | course | 4 CPUs, 16 GB | 24 h (resumable) |
-| `mace.sbatch spice` / `mdcath` | course_gpu | A100 10 GB slice, 4 CPUs, 32 GB | 72 h (resumable) |
+| `mace.sbatch spice` / `mdcath` | course_gpu | A100 10 GB slice, 4 CPUs, 16 GB | 72 h (resumable) |
 | `rl.sbatch` | course_gpu | A100 10 GB slice, 8 CPUs for CP2K, 32 GB | 24 h |
 
 ## 1. Log in, set your account, get the code
@@ -47,13 +47,13 @@ It must end with `CP2K OK ...` and `Setup OK`.
 Same script and same deterministic selection as the Windows build, so the files and train/test split match.
 
 ```bash
-sbatch wulver/build_data.sbatch          # all of SPICE + all 1,701 proteins, every 10th frame
+sbatch wulver/build_data.sbatch          # all of SPICE + all 1,701 proteins, every 20th frame
 tail -f prism-data.<jobid>.out
 ```
 
-The result is about 58 GB: every protein at all 5 temperatures and replicas, about 1,100 frames each (training samples about 25). Peak disk use is about 95 GB while the 37.5 GB SPICE download exists; it is deleted at the end. It downloads the full 590 GB of mdCATH, so expect 8-12 hours; if it times out, submit it again and it skips everything already written.
+The result is about 30 GB: every protein at all 5 temperatures and replicas, about 550 frames each (training samples about 25). Peak disk use is about 67 GB while the 37.5 GB SPICE download exists; it is deleted at the end. The course quota is 100 GB per student (`quota_info $LOGNAME`). It downloads the full 590 GB of mdCATH, so expect 8-12 hours; if it times out, submit it again and it skips everything already written.
 
-Other sizes: `--export=ALL,PRISM_FRAME_STRIDE=1` keeps every frame (~530 GB); `--export=ALL,PRISM_MDCATH_GB=50` builds only the 192 smallest proteins.
+Other sizes: `--export=ALL,PRISM_FRAME_STRIDE=10` keeps every 10th frame (~56 GB, peak ~95 GB: too close to the quota once the environment is installed); `--export=ALL,PRISM_MDCATH_GB=50` builds only the 192 smallest proteins.
 
 ## 4. Train MACE, then the RL agent
 

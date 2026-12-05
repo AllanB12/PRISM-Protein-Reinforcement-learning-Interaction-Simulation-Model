@@ -26,4 +26,7 @@ command -v mace_run_train
 # The CP2K test uses one core here; rl.sbatch gives CP2K one MPI rank per task.
 source wulver/env.sh cp2k
 python wulver/check_cp2k.py
+# Free the install caches: the course quota is 100 GB per student.
+rm -rf "$PIP_CACHE_DIR" "$CONDA_PKGS_DIRS"
+du -sh "$PRISM_ENV"
 echo "Setup OK. Next: sbatch wulver/build_data.sbatch"

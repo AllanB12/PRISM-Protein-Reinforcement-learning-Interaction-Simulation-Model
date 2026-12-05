@@ -7,7 +7,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=32G
+#SBATCH --mem=16G
 #SBATCH --gres=gpu:a100_10g:1
 #SBATCH --time=72:00:00
 # Trains the cheap MACE force field for one family on an A100 slice, then benchmarks it on the
