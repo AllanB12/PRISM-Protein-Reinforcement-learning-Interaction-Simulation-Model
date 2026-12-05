@@ -5,11 +5,13 @@ Run after `source wulver/env.sh cp2k` (it reads cp2k.command from config.wulver.
 import json
 import time
 from pathlib import Path
+import sys
 
 import numpy as np
 from ase.build import molecule
 
-from engines import calculate, make_atoms, make_cp2k
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # engines.py is one level up
+from engines import calculate, make_atoms, make_cp2k  # noqa: E402
 
 cfg = json.loads(Path("config.wulver.json").read_text())
 cfg["output_dir"] = str(Path("outputs").resolve())
