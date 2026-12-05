@@ -8,8 +8,11 @@ cd "$(dirname "$0")/.."
 PRISM_NO_ACTIVATE=1 source wulver/env.sh
 mkdir -p "$PRISM_DATA" "$PRISM_RAW" "$CONDA_PKGS_DIRS" "$PIP_CACHE_DIR" "$HF_HOME"
 
-if [ ! -d "$PRISM_ENV" ]; then
-    mamba create -y -p "$PRISM_ENV" python=3.10
+# conda, not mamba: the mamba launcher in Wulver's Miniforge3/24.11.3-0 module is broken
+# ("No module named 'mamba'"); this conda already uses the libmamba solver.
+if [ ! -x "$PRISM_ENV/bin/python" ]; then
+    rm -rf "$PRISM_ENV"          # a half-made env from an interrupted run
+    conda create -y -p "$PRISM_ENV" python=3.10
 fi
 set +u; conda activate "$PRISM_ENV"; set -u
 # Versions from the DS-492 quick-start. MACE and ASE come from pip so they reuse this exact torch

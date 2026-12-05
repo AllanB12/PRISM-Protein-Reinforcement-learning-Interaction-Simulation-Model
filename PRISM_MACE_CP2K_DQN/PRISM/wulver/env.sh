@@ -18,6 +18,8 @@ export HF_HOME=$PRISM_HOME/.hf_cache                                     # keeps
 
 module purge > /dev/null 2>&1
 module load wulver Miniforge3
+# Batch jobs never ran `conda init`; this defines the `conda activate` shell function.
+eval "$(conda shell.bash hook)"
 if [ "${1:-}" = cp2k ]; then
     # CP2K's toolchain (foss/2025a, GCC 14) conflicts with GCC/13.3.0, so it replaces it here.
     # PyTorch wheels bundle their own CUDA, so MACE still runs on the GPU without the CUDA module.
