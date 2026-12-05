@@ -5,7 +5,7 @@ Everything runs from `PRISM_MACE_CP2K_DQN/PRISM` inside your course directory. S
 | Job | Partition | Resources | Time limit set |
 |---|---|---|---|
 | `build_data.sbatch` | course | 4 CPUs, 16 GB | 24 h (resumable) |
-| `mace.sbatch spice` / `mdcath` | course_gpu | A100 10 GB slice, 4 CPUs, 32 GB | 24 h (resumable) |
+| `mace.sbatch spice` / `mdcath` | course_gpu | A100 10 GB slice, 4 CPUs, 32 GB | 72 h (resumable) |
 | `rl.sbatch` | course_gpu | A100 10 GB slice, 8 CPUs for CP2K, 32 GB | 24 h |
 
 ## 1. Log in, set your account, get the code

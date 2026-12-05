@@ -9,7 +9,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:a100_10g:1
-#SBATCH --time=24:00:00
+#SBATCH --time=72:00:00
 # Trains the cheap MACE force field for one family on an A100 slice, then benchmarks it on the
 # held-out test molecules. A resubmit continues from MACE's latest checkpoint.
 # Usage, from PRISM_MACE_CP2K_DQN/PRISM:  sbatch wulver/mace.sbatch spice   (or mdcath)
