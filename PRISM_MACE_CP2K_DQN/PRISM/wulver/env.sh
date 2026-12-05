@@ -36,6 +36,12 @@ else
 fi
 if [ -z "${PRISM_NO_ACTIVATE:-}" ]; then
     conda activate "$PRISM_ENV" || { _prism_fail "No conda env at $PRISM_ENV; run wulver/setup.sh first"; return 1; }
+    # The CP2K module brings its own Python, which can land ahead of the env on PATH
+    # (conda skips re-activating an env that is already active). Put the env first.
+    export PATH="$PRISM_ENV/bin:$PATH"
+    unset PYTHONPATH PYTHONHOME
+    [ "$(command -v python)" = "$PRISM_ENV/bin/python" ] || {
+        _prism_fail "python is $(command -v python), expected $PRISM_ENV/bin/python"; return 1; }
 fi
 _prism_restore
 
