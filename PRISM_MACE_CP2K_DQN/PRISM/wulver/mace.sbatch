@@ -13,7 +13,8 @@
 # Trains the cheap MACE force field for one family on an A100 slice, then benchmarks it on the
 # held-out test molecules. A resubmit continues from MACE's latest checkpoint.
 # Usage, from PRISM_MACE_CP2K_DQN/PRISM:  sbatch wulver/mace.sbatch spice   (or mdcath)
-# Out of GPU memory (likely for 1,000+ atom proteins)? Ask for a bigger slice if the course allows:
+# Proteins (up to data.max_atoms_for_mace atoms) use mace_training.batch_size_mdcath and
+# hidden_irreps_mdcath to fit the 10 GB slice. Still out of memory? Ask for a bigger slice:
 #   sbatch --gres=gpu:a100_20g:1 wulver/mace.sbatch mdcath
 set -euo pipefail
 FAMILY=${1:?Pass the family: spice or mdcath}

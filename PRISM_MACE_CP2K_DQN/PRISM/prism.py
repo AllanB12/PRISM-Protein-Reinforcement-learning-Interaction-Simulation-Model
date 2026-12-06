@@ -92,7 +92,7 @@ def train_mace(cfg: dict, family: str, member: int | None = None):
     cmd = [
         executable, f"--name={name}", f"--train_file={directory / 'train.xyz'}",
         f"--valid_file={directory / 'valid.xyz'}", "--model=MACE",
-        f"--hidden_irreps={opts['hidden_irreps']}", f"--r_max={opts['r_max_A']}",
+        f"--hidden_irreps={opts.get(f'hidden_irreps_{family}', opts['hidden_irreps'])}", f"--r_max={opts['r_max_A']}",
         f"--batch_size={batch_size}", f"--max_num_epochs={opts['epochs']}",
         f"--patience={opts['patience']}", f"--lr={opts['learning_rate']}",
         f"--forces_weight={opts['forces_weight']}", "--default_dtype=float32",

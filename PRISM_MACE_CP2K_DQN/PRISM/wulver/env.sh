@@ -15,6 +15,7 @@ export PRISM_ENV=${PRISM_ENV:-$PRISM_HOME/envs/prism}                    # conda
 export CONDA_PKGS_DIRS=$PRISM_HOME/.conda_pkgs
 export PIP_CACHE_DIR=$PRISM_HOME/.pip_cache
 export HF_HOME=$PRISM_HOME/.hf_cache                                     # keeps Hugging Face out of ~/.cache
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True                   # less fragmentation on 10 GB slices
 
 module purge > /dev/null 2>&1
 module load wulver Miniforge3

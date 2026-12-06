@@ -51,7 +51,9 @@
     "learning_rate": 0.001,
     "energy_weight_spice": 1.0,
     "forces_weight": 10.0,
-    "batch_size_spice": 8
+    "batch_size_spice": 8,
+    "batch_size_mdcath": 1,
+    "hidden_irreps_mdcath": "64x0e + 64x1o"
   },
   "cp2k": {
     "command": "",
