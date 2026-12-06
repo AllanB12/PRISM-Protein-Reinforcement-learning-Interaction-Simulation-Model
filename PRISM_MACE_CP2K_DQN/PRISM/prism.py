@@ -265,7 +265,8 @@ def collect(cfg: dict, family: str, split: str | None = None, shard: int = 0, nu
     if not 0 <= shard < num_shards:
         raise ValueError("Need 0 <= shard < num_shards")
     d = cfg["data"]
-    counts = {"train": d["collect_molecules_per_split"], "valid": d["collect_molecules_per_split"],
+    counts = {"train": d["collect_molecules_per_split"],
+              "valid": d.get("collect_valid_molecules", d["collect_molecules_per_split"]),
               "test": d["evaluation_molecules"]}
     cheap = make_cheap(cfg, family)
     folder = Path(cfg["output_dir"]) / family

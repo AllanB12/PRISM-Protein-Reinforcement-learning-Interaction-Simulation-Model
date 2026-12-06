@@ -9,14 +9,14 @@
     "prepare_molecules_per_split": 1000,
     "prepare_frames_per_molecule": 5,
     "max_atoms_for_mace": 1200,
-    "collect_molecules_per_split": 24,
-    "collect_steps": 40,
-    "evaluation_molecules": 24,
-    "evaluation_steps": 40,
+    "collect_molecules_per_split": 200,
+    "collect_steps": 200,
+    "evaluation_molecules": 80,
+    "evaluation_steps": 200,
     "benchmark_molecules": 200,
-    "collect_audit_every": 2,
+    "collect_audit_every": 4,
     "collect_dft_probability": 0.3,
-    "closed_loop_molecules": 4,
+    "closed_loop_molecules": 10,
     "rl_min_atoms": 8,
     "rl_max_atoms": 30,
     "evaluation_policies": [
@@ -26,7 +26,8 @@
       "random",
       "uncertainty",
       "dqn"
-    ]
+    ],
+    "collect_valid_molecules": 40
   },
   "mace": {
     "spice": {
@@ -59,11 +60,11 @@
     "basis_set": "DZVP-MOLOPT-SR-GTH",
     "basis_set_file": "BASIS_MOLOPT",
     "potential_file": "POTENTIAL",
-    "cutoff_Ry": 400,
+    "cutoff_Ry": 300,
     "max_scf": 100
   },
   "chemistry": {
-    "vacuum_margin_A": 8.0,
+    "vacuum_margin_A": 5.0,
     "explicit_assumption": null
   },
   "simulation": {
