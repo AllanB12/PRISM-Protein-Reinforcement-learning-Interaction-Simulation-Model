@@ -53,7 +53,8 @@
     "forces_weight": 10.0,
     "batch_size_spice": 8,
     "batch_size_mdcath": 1,
-    "hidden_irreps_mdcath": "64x0e + 64x1o"
+    "hidden_irreps_mdcath": "32x0e + 32x1o",
+    "r_max_A_mdcath": 4.0
   },
   "cp2k": {
     "command": "",
@@ -92,7 +93,8 @@
     "learning_rate": 0.0001,
     "batch_size": 128,
     "gamma": 0.98,
-    "gradient_updates": 2500,
+    "gradient_updates": 5000,
+    "checkpoint": "last",
     "target_update_every": 100,
     "validate_every": 50,
     "early_stop_updates": 400,

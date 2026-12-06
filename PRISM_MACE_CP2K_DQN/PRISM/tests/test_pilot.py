@@ -161,6 +161,32 @@ class ReplayTests(unittest.TestCase):
             self.assertLess(best["force_rmse_used_eV_A"], by["random:0.5"]["force_rmse_used_eV_A"])
             oracle = [r for r in rows if r["family"] == "oracle"]
             self.assertTrue(oracle)
+            for r in rows:                                               # bootstrap intervals
+                lo, hi = r["force_rmse_ci95"]
+                self.assertLessEqual(lo, hi)
+                self.assertLessEqual(r["dft_fraction_ci95"][0], r["dft_fraction"] + 1e-9)
+            report = json.loads((Path(tmp) / "spice" / "replay_eval.json").read_text())
+            for c in report["comparisons"]:                             # matched-budget head-to-head
+                self.assertAlmostEqual(c["dqn_dft_fraction"], c["uncertainty_dft_fraction"], delta=0.02)
+                self.assertLessEqual(c["oracle_force_rmse"], c["uncertainty_force_rmse"] + 1e-9)
+
+    def test_fixed_length_training_keeps_last_network(self):
+        import prism
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "spice" / "transitions"
+            folder.mkdir(parents=True)
+            synthetic_transitions(folder / "train_s000of001.npz", 10, 10, 1)
+            synthetic_transitions(folder / "valid_s000of001.npz", 5, 10, 3)
+            cfg = {"output_dir": tmp, "seed": 3, "device": "cpu", "reward": dict(REWARD),
+                   "rl": {"hidden_width": 16, "learning_rate": 0.001, "gamma": 0.9,
+                          "gradient_updates": 120, "batch_size": 32, "target_update_every": 50,
+                          "validate_every": 25, "early_stop_updates": 25, "minimum_improvement": 10.0,
+                          "checkpoint": "last", "force_scale_eV_A": 10.0}}
+            prism.train_dqn(cfg, "spice", cost_weight=0.2)
+            report = json.loads((Path(tmp) / "spice" / "dqn_training_cw0.2.json").read_text())
+            self.assertEqual(report["last_update"], 120)                 # no early stop
+            self.assertEqual(report["checkpoint"], "last")
+            self.assertTrue((Path(tmp) / "spice" / "dqn_cw0.2.pt").is_file())
 
     def test_policy_specs(self):
         import prism

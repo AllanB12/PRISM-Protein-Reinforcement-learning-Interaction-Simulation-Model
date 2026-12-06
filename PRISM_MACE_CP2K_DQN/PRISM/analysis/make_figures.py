@@ -85,10 +85,17 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
             pts = curve(rows, family, key, ends=False)
             style["ms"] = 8
             ax.plot(pts[:, 0] * 100, pts[:, 1], lw=0, **style)
+            ci_key = {"force_rmse_used_eV_A": "force_rmse_ci95", "bad_step_fraction": "bad_step_ci95"}[key]
+            for r in rows:   # 95% bootstrap interval over held-out trajectories
+                if r["family"] == "dqn" and ci_key in r:
+                    lo, hi = r[ci_key]
+                    ax.plot([r["dft_fraction"] * 100] * 2, [lo, hi], color=color, lw=1.5, zorder=2)
             ymax = max(r[key] for r in rows) or 1.0
             last = None
             for r in sorted((r for r in rows if r["family"] == "dqn"), key=lambda r: r["dft_fraction"]):
                 x, y = r["dft_fraction"] * 100, r[key]
+                if r["dft_fraction"] in (0.0, 1.0):
+                    continue   # same point as always-MACE / always-DFT; the table names them
                 if last and abs(x - last[0]) < 5 and abs(y - last[1]) < 0.05 * ymax:
                     continue   # would overlap the previous label; the table has every value
                 w = r["policy"].split(":", 1)[1] if ":" in r["policy"] else ""
@@ -208,6 +215,17 @@ def main():
         report.append(write_table(budget_table(rows, "bad_step_fraction"), args.out / "budget_bad_steps",
                                   "Lowest large-error-step fraction within a DFT budget"))
         report.append(write_table(rows, args.out / "replay_all", "Every operating point"))
+        heads = [{"agent": pretty(c["dqn"]), "DFT %": round(100 * c["dqn_dft_fraction"], 1),
+                  "RL force RMSE": round(c["dqn_force_rmse"], 4),
+                  "uncertainty rule RMSE": round(c["uncertainty_force_rmse"], 4),
+                  "oracle RMSE": round(c["oracle_force_rmse"], 4),
+                  "RL minus uncertainty (95% CI)": "{:+.4f} [{:+.4f}, {:+.4f}]".format(
+                      c["rmse_difference"], *c["rmse_difference_ci95"]),
+                  "gap to oracle closed": None if c["gap_to_oracle_closed"] is None else round(c["gap_to_oracle_closed"], 3),
+                  "RL bad steps": round(c["dqn_bad_steps"], 4), "uncertainty bad steps": round(c["uncertainty_bad_steps"], 4)}
+                 for c in replay.get("comparisons", [])]
+        report.append(write_table(heads, args.out / "head_to_head",
+                                  "RL agent vs. uncertainty threshold at the same DFT budget (negative = RL better)"))
 
     summary = closed_loop(args.results, args.out)
     if summary:

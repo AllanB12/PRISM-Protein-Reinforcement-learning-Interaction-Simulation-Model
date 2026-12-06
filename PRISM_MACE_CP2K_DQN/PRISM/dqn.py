@@ -93,6 +93,11 @@ def load_transitions(paths, device, config: dict | None = None):
     return s, a.long(), r.float(), s2, done.float()
 
 
+def save(q, width: int, destination: Path):
+    torch.save({"state_dict": {k: v.detach().cpu() for k, v in q.state_dict().items()},
+                "width": width, "obs_size": OBS_SIZE}, destination)
+
+
 def train(config: dict, train_path, valid_path, destination: Path):
     """Double-DQN fitted to audited transitions; validation molecules are unseen.
 
@@ -115,6 +120,9 @@ def train(config: dict, train_path, valid_path, destination: Path):
     optimizer = torch.optim.Adam(q.parameters(), lr=float(c["learning_rate"]))
     loss_func = nn.SmoothL1Loss()
     n, best, last_improvement = len(dataset[0]), float("inf"), 0
+    # "last": train for exactly gradient_updates and keep the final network. The held-out Bellman
+    # loss is measured against a moving target network, so its minimum is a poor stopping signal.
+    keep_best = c.get("checkpoint", "best_loss") == "best_loss"
     history = []
     destination.parent.mkdir(parents=True, exist_ok=True)
     for update in range(1, int(c["gradient_updates"]) + 1):
@@ -143,11 +151,13 @@ def train(config: dict, train_path, valid_path, destination: Path):
             history.append({"update": update, "heldout_bellman_loss": score})
             if score + float(c["minimum_improvement"]) < best:
                 best, last_improvement = score, update
-                torch.save({"state_dict": {k: v.detach().cpu() for k, v in q.state_dict().items()},
-                            "width": width, "obs_size": OBS_SIZE}, destination)
-            elif update - last_improvement >= int(c["early_stop_updates"]):
+                if keep_best:
+                    save(q, width, destination)
+            elif keep_best and update - last_improvement >= int(c["early_stop_updates"]):
                 break
+    if not keep_best:
+        save(q, width, destination)
     if not destination.is_file():
         raise RuntimeError("No DQN checkpoint was saved. Check validate_every and gradient_updates.")
-    return {"best_heldout_bellman_loss": best, "last_update": update,
+    return {"best_heldout_bellman_loss": best, "last_update": update, "checkpoint": c.get("checkpoint", "best_loss"),
             "train_samples": len(dataset[0]), "valid_samples": len(validation[0]), "history": history}

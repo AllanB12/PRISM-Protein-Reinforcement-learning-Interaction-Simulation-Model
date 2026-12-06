@@ -92,7 +92,7 @@ def train_mace(cfg: dict, family: str, member: int | None = None):
     cmd = [
         executable, f"--name={name}", f"--train_file={directory / 'train.xyz'}",
         f"--valid_file={directory / 'valid.xyz'}", "--model=MACE",
-        f"--hidden_irreps={opts.get(f'hidden_irreps_{family}', opts['hidden_irreps'])}", f"--r_max={opts['r_max_A']}",
+        f"--hidden_irreps={opts.get(f'hidden_irreps_{family}', opts['hidden_irreps'])}", f"--r_max={opts.get(f'r_max_A_{family}', opts['r_max_A'])}",
         f"--batch_size={batch_size}", f"--max_num_epochs={opts['epochs']}",
         f"--patience={opts['patience']}", f"--lr={opts['learning_rate']}",
         f"--forces_weight={opts['forces_weight']}", "--default_dtype=float32",
@@ -366,15 +366,33 @@ def replay_eval(cfg: dict, family: str):
         specs.append("dqn")
     oracle = [("oracle", float(v)) for v in np.unique(np.quantile(rmse, quantiles))]
 
+    # Uncertainty over held-out molecules: bootstrap whole trajectories (steps within one
+    # trajectory are correlated), with the same resamples for every rule so differences are paired.
+    _, inv = np.unique(traj, return_inverse=True)
+    n_traj = int(inv.max()) + 1
+    boot = np.random.default_rng(int(cfg["seed"])).integers(0, n_traj, size=(2000, n_traj))
+    steps_per_traj = np.bincount(inv, minlength=n_traj)[boot].sum(axis=1)
+
+    def resampled(actions):
+        """(force RMSE, DFT fraction, bad-step fraction) for each bootstrap resample."""
+        used = np.where(actions == 1, 0.0, mse)
+        sums = [np.bincount(inv, w.astype(float), n_traj)[boot].sum(axis=1)
+                for w in (used, actions, (actions == 0) & (rmse > bad))]
+        return np.sqrt(sums[0] / steps_per_traj), sums[1] / steps_per_traj, sums[2] / steps_per_traj
+
+    def ci(x):
+        return [round(float(v), 6) for v in np.percentile(x, [2.5, 97.5])]
+
     def score(name, actions):
         used = np.where(actions == 1, 0.0, mse)
+        b_rmse, b_dft, b_bad = resampled(actions)
         return {"policy": name, "family": name.split(":")[0], "steps": int(len(actions)),
-                "trajectories": int(len(np.unique(traj))), "dft_fraction": float(actions.mean()),
+                "trajectories": n_traj, "dft_fraction": float(actions.mean()),
                 "force_rmse_used_eV_A": float(np.sqrt(used.mean())),
-                "bad_step_fraction": float(np.mean((actions == 0) & (rmse > bad)))}
+                "bad_step_fraction": float(np.mean((actions == 0) & (rmse > bad))),
+                "dft_fraction_ci95": ci(b_dft), "force_rmse_ci95": ci(b_rmse), "bad_step_ci95": ci(b_bad)}
 
-    rows = []
-    for spec in specs:
+    def replay(spec):
         choose = policy_by_name(spec, cpu, family, seed=int(cfg["seed"]))
         actions = np.zeros(len(s), dtype=int)
         last_gap, last_action = None, 0
@@ -388,16 +406,56 @@ def replay_eval(cfg: dict, family: str):
             actions[i] = int(choose(obs, None))
             last_gap = mse[i] if actions[i] else None
             last_action = actions[i]
-        rows.append(score(spec, actions))
+        return actions
+
+    rows, decisions = [], {}
+    for spec in specs:
+        decisions[spec] = replay(spec)
+        rows.append(score(spec, decisions[spec]))
     for name, v in oracle:   # knows the true error: an upper bound, not a usable method
         rows.append(score(f"oracle:{v:.6g}", (rmse > v).astype(int)))
+
+    # Head-to-head at equal cost: for each agent, the uncertainty threshold (on-the-fly rule) and
+    # the oracle that call DFT on the same fraction of steps. The threshold is set from the test
+    # set's own uncertainty distribution, which if anything favours the baseline.
+    unc = s[:, IDX_UNC_MAX] * UNC_SCALE
+    comparisons = []
+    for r in [r for r in rows if r["family"] == "dqn" and 0.0 < r["dft_fraction"] < 1.0]:
+        f = r["dft_fraction"]
+        spec = f"uncertainty:{float(np.quantile(unc, 1.0 - f)):.6g}"
+        if spec not in decisions:
+            decisions[spec] = replay(spec)
+            rows.append(score(spec, decisions[spec]))
+        orc = (rmse > np.quantile(rmse, 1.0 - f)).astype(int)
+        d_rmse, _, d_bad = resampled(decisions[r["policy"]])
+        u_rmse, u_dft, u_bad = resampled(decisions[spec])
+        o_rmse = float(np.sqrt(np.where(orc == 1, 0.0, mse).mean()))
+        u_row = next(x for x in rows if x["policy"] == spec)
+        gap = u_row["force_rmse_used_eV_A"] - o_rmse
+        comparisons.append({
+            "dqn": r["policy"], "uncertainty": spec,
+            "dqn_dft_fraction": f, "uncertainty_dft_fraction": u_row["dft_fraction"],
+            "dqn_force_rmse": r["force_rmse_used_eV_A"], "uncertainty_force_rmse": u_row["force_rmse_used_eV_A"],
+            "oracle_force_rmse": o_rmse,
+            "rmse_difference": r["force_rmse_used_eV_A"] - u_row["force_rmse_used_eV_A"],
+            "rmse_difference_ci95": ci(d_rmse - u_rmse),
+            "p_dqn_not_better": float(np.mean(d_rmse - u_rmse >= 0.0)),
+            "gap_to_oracle_closed": (u_row["force_rmse_used_eV_A"] - r["force_rmse_used_eV_A"]) / gap if gap > 0 else None,
+            "dqn_bad_steps": r["bad_step_fraction"], "uncertainty_bad_steps": u_row["bad_step_fraction"],
+            "bad_step_difference_ci95": ci(d_bad - u_bad),
+        })
     report = {"family": family, "files": [str(f) for f in files], "bad_step_rmse_eV_A": bad,
-              "note": "Decisions replayed on fixed, fully audited held-out trajectories.", "rows": rows}
+              "note": "Decisions replayed on fixed, fully audited held-out trajectories. "
+                      "95% intervals: 2000 bootstrap resamples of whole trajectories.",
+              "rows": rows, "comparisons": comparisons}
     (folder / "replay_eval.json").write_text(json.dumps(report, indent=2))
     print(f"{'policy':<24}{'DFT frac':>10}{'RMSE used':>11}{'bad steps':>11}")
     for r in rows:
         print(f"{r['policy']:<24}{r['dft_fraction']:>10.3f}{r['force_rmse_used_eV_A']:>11.4f}{r['bad_step_fraction']:>11.3f}")
-    print(f"{len(s)} steps on {len(np.unique(traj))} held-out trajectories -> {folder / 'replay_eval.json'}")
+    for c in comparisons:
+        print(f"{c['dqn']} vs {c['uncertainty']} at {c['dqn_dft_fraction']:.1%} DFT: RMSE {c['dqn_force_rmse']:.4f} vs "
+              f"{c['uncertainty_force_rmse']:.4f} (diff 95% CI {c['rmse_difference_ci95']}, oracle {c['oracle_force_rmse']:.4f})")
+    print(f"{len(s)} steps on {n_traj} held-out trajectories -> {folder / 'replay_eval.json'}")
 
 
 def evaluate(cfg: dict, family: str, shard: int = 0, num_shards: int = 1):
