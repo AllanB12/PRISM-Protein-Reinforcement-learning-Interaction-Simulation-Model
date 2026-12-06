@@ -146,7 +146,11 @@ def pretty(policy: str) -> str:
 
 def closed_loop(folder: Path, figs: Path):
     files = sorted(folder.glob("evaluation*.json"))
-    rows = [r for f in files for r in json.loads(f.read_text())]
+    rows, seen = [], set()
+    for r in (r for f in files for r in json.loads(f.read_text())):
+        if (r["policy"], r["molecule"]) not in seen:   # each batch re-runs the always-DFT reference
+            seen.add((r["policy"], r["molecule"]))
+            rows.append(r)
     if not rows:
         return None
     by = {}

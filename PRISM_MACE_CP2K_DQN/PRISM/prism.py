@@ -531,17 +531,20 @@ def replay_eval(cfg: dict, family: str):
     print(f"{len(s)} steps on {n_traj} held-out trajectories -> {folder / 'replay_eval.json'}")
 
 
-def evaluate(cfg: dict, family: str, shard: int = 0, num_shards: int = 1):
+def evaluate(cfg: dict, family: str, shard: int = 0, num_shards: int = 1,
+             policies: list[str] | None = None, tag: str = ""):
     """Closed-loop runs: each policy drives its own trajectory, audited by CP2K at every step,
-    and positions are compared with the always-DFT trajectory. Policies: data.evaluation_policies."""
+    and positions are compared with the always-DFT trajectory. Policies: `policies`, else
+    data.evaluation_policies. A tag keeps a later batch from overwriting an earlier one."""
     from engines import make_cheap, simulate
     mols = list(enumerate(rl_molecules(cfg, family, "test", cfg["data"].get("closed_loop_molecules", 2))))
     mols = mols[shard::num_shards]
     if not mols:
         raise ValueError("No held-out test molecules for this shard")
     cheap = make_cheap(cfg, family)
-    names = cfg["data"].get("evaluation_policies",
-                            ["always-dft", "always-mlff", "threshold", "random", "uncertainty", "dqn"])
+    names = policies or cfg["data"].get("evaluation_policies",
+                                        ["always-dft", "always-mlff", "threshold", "random", "uncertainty", "dqn"])
+    tag = f"_{tag}" if tag else ""
     if names[0] != "always-dft":
         raise ValueError("evaluation_policies must start with always-dft (the reference trajectory)")
     folder = Path(cfg["output_dir"]) / family
@@ -557,7 +560,7 @@ def evaluate(cfg: dict, family: str, shard: int = 0, num_shards: int = 1):
             except Exception as exc:
                 print(f"FAILED {mol.key} {name}: {exc!r}", flush=True)
                 continue
-            record(folder / "runs" / f"eval_s{shard:03d}of{num_shards:03d}.sqlite", result)
+            record(folder / "runs" / f"eval{tag}_s{shard:03d}of{num_shards:03d}.sqlite", result)
             outputs[name] = result
         if "always-dft" not in outputs:
             continue
@@ -572,7 +575,7 @@ def evaluate(cfg: dict, family: str, shard: int = 0, num_shards: int = 1):
         print(json.dumps([x for x in summaries if x["molecule"] == mol.key], indent=1), flush=True)
     if not summaries:
         raise RuntimeError("No test systems satisfy CP2K size/metadata constraints")
-    name = "evaluation.json" if num_shards == 1 else f"evaluation_s{shard:03d}of{num_shards:03d}.json"
+    name = f"evaluation{tag}.json" if num_shards == 1 else f"evaluation{tag}_s{shard:03d}of{num_shards:03d}.json"
     (folder / name).write_text(json.dumps(summaries, indent=2))
     print("Evaluation performs CP2K audits on every visited state; audit time is NOT deployment cost.")
 
@@ -591,6 +594,10 @@ def main():
         if name in ("collect", "evaluate"):
             p.add_argument("--shard", type=int, default=0)
             p.add_argument("--num-shards", type=int, default=1)
+        if name == "evaluate":
+            p.add_argument("--policies", nargs="+", default=None,
+                           help="override data.evaluation_policies; must start with always-dft")
+            p.add_argument("--tag", default="", help="suffix for this batch's output files")
         if name == "collect":
             p.add_argument("--split", default=None, choices=("train", "valid", "test"),
                            help="default: train and valid")
@@ -615,7 +622,7 @@ def main():
     elif args.command == "benchmark-mace": benchmark_mace(cfg, args.family, args.member)
     elif args.command == "collect": collect(cfg, args.family, args.split, args.shard, args.num_shards)
     elif args.command == "train-dqn": train_dqn(cfg, args.family, args.cost_weight)
-    elif args.command == "evaluate": evaluate(cfg, args.family, args.shard, args.num_shards)
+    elif args.command == "evaluate": evaluate(cfg, args.family, args.shard, args.num_shards, args.policies, args.tag)
     elif args.command == "replay-eval": replay_eval(cfg, args.family)
     elif args.command == "train-regressor": train_regressor(cfg, args.family)
     elif args.command == "simulate":
