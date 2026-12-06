@@ -49,6 +49,9 @@ class DatasetTests(unittest.TestCase):
             stats = export_xyz(splits, output, family, None, 2, 100)
             self.assertEqual(stats, {"train": 4, "valid": 2, "test": 2})
             txt = (output / "train.xyz").read_text()
+            # mace_run_train looks for these key names; plain energy/forces fail to load.
+            self.assertIn("REF_forces:R:3", txt)
+            self.assertIn("REF_energy=", txt)
             if family == "mdcath":
                 self.assertIn("config_energy_weight=0", txt)
             else:

@@ -83,6 +83,8 @@ def train_mace(cfg: dict, family: str):
         f"--forces_weight={opts['forces_weight']}", "--default_dtype=float32",
         f"--device={resolve_device(cfg['device'])}", f"--seed={cfg['seed']}",
         "--ema", "--ema_decay=0.99", "--amsgrad",
+        # Label names written by dataset.export_xyz.
+        "--energy_key=REF_energy", "--forces_key=REF_forces",
         # Resume from build/checkpoints after a cluster time limit or preemption.
         "--restart_latest",
     ]

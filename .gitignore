@@ -34,3 +34,6 @@ Thumbs.db
 # Simulation and molecule databases (data, not code)
 *.sqlite
 molecule_db/
+
+# Job logs and result summaries copied down from Wulver
+wulver_results/

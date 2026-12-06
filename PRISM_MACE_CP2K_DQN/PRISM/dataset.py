@@ -148,8 +148,10 @@ def export_xyz(split: dict[str, list[Molecule]], output: Path, family: str,
                     # prevents missing mdCATH labels being treated as physics.
                     energy = sample["E"] if has_energy else 0.0
                     out.write(f"{len(z)}\n")
-                    out.write('Properties=species:S:1:pos:R:3:forces:R:3 '
-                              f'energy={energy:.12g} config_energy_weight={int(has_energy)} '
+                    # REF_ keys: MACE 0.3.16 reads REF_energy/REF_forces by default, and ASE claims
+                    # plain energy/forces for its own calculator results.
+                    out.write('Properties=species:S:1:pos:R:3:REF_forces:R:3 '
+                              f'REF_energy={energy:.12g} config_energy_weight={int(has_energy)} '
                               'pbc="F F F"\n')
                     for atom, pos, frc in zip(z, xyz, force):
                         # ASE symbols provided by table without requiring ASE in loader
