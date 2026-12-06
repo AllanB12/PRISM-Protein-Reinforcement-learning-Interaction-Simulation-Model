@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import shlex
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -113,9 +115,14 @@ def make_cp2k(config: dict, system: dict, label: Path):
     opts = config["cp2k"]
     if not opts.get("command"):
         raise ValueError("Set cp2k.command to the cluster CP2K shell command, e.g. 'cp2k.psmp -s'")
-    label.parent.mkdir(parents=True, exist_ok=True)
+    # CP2K caps GLOBAL/PROJECT (which ASE fills with the label) at 80 characters, and the shell
+    # protocol splits on spaces. So start CP2K inside the run folder and give it only a short,
+    # space-free file prefix; the shell writes the .inp/.out files relative to that folder.
+    workdir = Path(label).resolve().parent
+    workdir.mkdir(parents=True, exist_ok=True)
+    prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(label).name)[:40] or "cp2k"
     return CP2K(
-        label=str(label), command=opts["command"], xc=opts["xc"],
+        label=prefix, command=f"cd {shlex.quote(str(workdir))} && exec {opts['command']}", xc=opts["xc"],
         basis_set=opts["basis_set"], basis_set_file=opts["basis_set_file"],
         potential_file=opts["potential_file"], cutoff=float(opts["cutoff_Ry"]) * units.Ry,
         max_scf=int(opts["max_scf"]), charge=system["charge"],
