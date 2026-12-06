@@ -60,7 +60,26 @@ def prepare(cfg: dict, family: str):
     print("IMPORTANT: no periodic cell in the supplied data; EXTXYZ uses explicitly nonperiodic approximation.")
 
 
-def train_mace(cfg: dict, family: str):
+def mace_member(cfg: dict, family: str, member: int | None):
+    """(run name, build folder, model file, seed) for the single model or one ensemble member.
+
+    Ensemble members live under outputs/<family>/ensemble/ so they never share checkpoints
+    with the single model; member k is trained with seed = cfg seed + k.
+    """
+    folder = Path(cfg["output_dir"]) / family
+    if member is None:
+        return f"prism_{family}", folder / "mace_build", Path(cfg["mace"][family]["model_path"]), int(cfg["seed"])
+    ens = folder / "ensemble"
+    return (f"prism_{family}_m{member}", ens / f"build_m{member}", ens / f"m{member}.model",
+            int(cfg["seed"]) + member)
+
+
+def ensemble_paths(cfg: dict, family: str) -> list[Path]:
+    size = int(cfg["mace"][family].get("ensemble_size", 0))
+    return [mace_member(cfg, family, k)[2] for k in range(size)]
+
+
+def train_mace(cfg: dict, family: str, member: int | None = None):
     """Use the official MACE command, keeping third-party training code out of PRISM."""
     executable = shutil.which("mace_run_train")
     if not executable:
@@ -69,19 +88,19 @@ def train_mace(cfg: dict, family: str):
     for name in ("train.xyz", "valid.xyz"):
         if not (directory / name).is_file():
             raise FileNotFoundError(f"Missing {directory / name}. Run prepare first.")
-    build = Path(cfg["output_dir"]) / family / "mace_build"
+    name, build, dest, seed = mace_member(cfg, family, member)
     build.mkdir(parents=True, exist_ok=True)
-    name = f"prism_{family}"
     opts = cfg["mace_training"]
+    batch_size = opts.get(f"batch_size_{family}", opts["batch_size"])
     from engines import resolve_device
     cmd = [
         executable, f"--name={name}", f"--train_file={directory / 'train.xyz'}",
         f"--valid_file={directory / 'valid.xyz'}", "--model=MACE",
         f"--hidden_irreps={opts['hidden_irreps']}", f"--r_max={opts['r_max_A']}",
-        f"--batch_size={opts['batch_size']}", f"--max_num_epochs={opts['epochs']}",
+        f"--batch_size={batch_size}", f"--max_num_epochs={opts['epochs']}",
         f"--patience={opts['patience']}", f"--lr={opts['learning_rate']}",
         f"--forces_weight={opts['forces_weight']}", "--default_dtype=float32",
-        f"--device={resolve_device(cfg['device'])}", f"--seed={cfg['seed']}",
+        f"--device={resolve_device(cfg['device'])}", f"--seed={seed}",
         "--ema", "--ema_decay=0.99", "--amsgrad",
         # Label names written by dataset.export_xyz.
         "--energy_key=REF_energy", "--forces_key=REF_forces",
@@ -101,7 +120,6 @@ def train_mace(cfg: dict, family: str):
     if not candidates:
         raise RuntimeError(f"MACE finished but {name}.model was not found under {build}")
     best = sorted(candidates, key=lambda p: p.stat().st_mtime)[-1]
-    dest = Path(cfg["mace"][family]["model_path"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(best, dest)
     print(f"Trained MACE checkpoint saved to {dest}")
@@ -149,17 +167,19 @@ def single_run(cfg: dict, family: str, molecule: str, split: str, frame: int,
     print(json.dumps({"run_id": run_id, **result["summary"]}, indent=2))
 
 
-def benchmark_mace(cfg: dict, family: str):
+def benchmark_mace(cfg: dict, family: str, member: int | None = None):
     """Held-out force precision against NPZ labels, without any DFT engine.
 
     For mdCATH the labels are classical MD, NOT quantum reference forces.
     For SPICE they are its published DFT forces, which may differ from CP2K.
     """
     from engines import calculate, make_atoms, make_mace
-    mols = selected(split_data(cfg, family)["test"], cfg["data"]["evaluation_molecules"])
+    count = cfg["data"].get("benchmark_molecules", cfg["data"]["evaluation_molecules"])
+    mols = selected(split_data(cfg, family)["test"], count)
     if not mols:
         raise ValueError("No held-out test molecules")
-    calc = make_mace(cfg, family)
+    model = mace_member(cfg, family, member)[2]
+    calc = make_mace(cfg, family, model_path=model)
     entries = []
     all_error = 0.0
     all_values = 0
@@ -185,14 +205,15 @@ def benchmark_mace(cfg: dict, family: str):
             all_values += n
     if not all_values:
         raise RuntimeError("No test configurations fit within the MLFF atom limit")
-    report = {"family": family, "reference": "SPICE DFT" if family == "spice" else "mdCATH classical MD",
+    report = {"family": family, "model": str(model), "reference": "SPICE DFT" if family == "spice" else "mdCATH classical MD",
               "pbc_assumption": "nonperiodic; no cell given in NPZ",
               "force_mse_eV2_A2": all_error / all_values,
               "force_rmse_eV_A": float(np.sqrt(all_error / all_values)), "molecules": entries}
     folder = Path(cfg["output_dir"]) / family
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "mace_benchmark.json").write_text(json.dumps(report, indent=2))
-    print(json.dumps(report, indent=2))
+    name = "mace_benchmark.json" if member is None else f"mace_benchmark_m{member}.json"
+    (folder / name).write_text(json.dumps(report, indent=2))
+    print(json.dumps({k: v for k, v in report.items() if k != "molecules"}, indent=2))
 
 
 def collect(cfg: dict, family: str):
@@ -280,6 +301,9 @@ def main():
     for name in ("inspect", "prepare", "train-mace", "benchmark-mace", "collect", "train-dqn", "evaluate", "simulate"):
         p = sub.add_parser(name)
         p.add_argument("--family", required=True, choices=("mdcath", "spice"))
+        if name in ("train-mace", "benchmark-mace"):
+            p.add_argument("--member", type=int, default=None,
+                           help="ensemble member k (seed + k) instead of the single model")
         if name == "simulate":
             p.add_argument("--molecule", required=True)
             p.add_argument("--split", default="test", choices=("train", "valid", "test"))
@@ -294,8 +318,8 @@ def main():
     cfg = read_config(args.config)
     if args.command == "inspect": inspect(cfg, args.family)
     elif args.command == "prepare": prepare(cfg, args.family)
-    elif args.command == "train-mace": train_mace(cfg, args.family)
-    elif args.command == "benchmark-mace": benchmark_mace(cfg, args.family)
+    elif args.command == "train-mace": train_mace(cfg, args.family, args.member)
+    elif args.command == "benchmark-mace": benchmark_mace(cfg, args.family, args.member)
     elif args.command == "collect": collect(cfg, args.family)
     elif args.command == "train-dqn": train_dqn(cfg, args.family)
     elif args.command == "evaluate": evaluate(cfg, args.family)

@@ -6,27 +6,38 @@
   "device": "auto",
   "data": {
     "valid_fraction": 0.1,
-    "prepare_molecules_per_split": 200,
+    "prepare_molecules_per_split": 1000,
     "prepare_frames_per_molecule": 5,
     "max_atoms_for_mace": 1200,
     "collect_molecules_per_split": 2,
     "collect_steps": 8,
     "evaluation_molecules": 2,
-    "evaluation_steps": 12
+    "evaluation_steps": 12,
+    "benchmark_molecules": 200
   },
   "mace": {
-    "spice": {"backend": "trained", "model_path": "outputs/spice/mace.model", "dtype": "float32"},
-    "mdcath": {"backend": "trained", "model_path": "outputs/mdcath/mace.model", "dtype": "float32"}
+    "spice": {
+      "backend": "trained",
+      "model_path": "outputs/spice/mace.model",
+      "dtype": "float32",
+      "ensemble_size": 3
+    },
+    "mdcath": {
+      "backend": "trained",
+      "model_path": "outputs/mdcath/mace.model",
+      "dtype": "float32"
+    }
   },
   "mace_training": {
     "hidden_irreps": "128x0e + 128x1o",
     "r_max_A": 5.0,
     "batch_size": 2,
-    "epochs": 80,
-    "patience": 15,
+    "epochs": 40,
+    "patience": 10,
     "learning_rate": 0.001,
     "energy_weight_spice": 1.0,
-    "forces_weight": 10.0
+    "forces_weight": 10.0,
+    "batch_size_spice": 8
   },
   "cp2k": {
     "command": "",
@@ -69,7 +80,7 @@
     "target_update_every": 100,
     "validate_every": 50,
     "early_stop_updates": 400,
-    "minimum_improvement": 0.00001,
+    "minimum_improvement": 1e-05,
     "threshold_force_eV_A": 15.0,
     "force_scale_eV_A": 10.0
   }

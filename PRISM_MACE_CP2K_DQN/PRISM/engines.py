@@ -31,7 +31,7 @@ def resolve_device(device: str) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def make_mace(config: dict, family: str):
+def make_mace(config: dict, family: str, model_path: str | Path | None = None):
     """Return an ASE calculator, using either a trained model or an explicit foundation model."""
     from mace.calculators import MACECalculator, mace_off, mace_mp
     spec = config["mace"][family]
@@ -39,7 +39,7 @@ def make_mace(config: dict, family: str):
     dtype = spec.get("dtype", "float32")
     backend = spec["backend"]
     if backend == "trained":
-        model = Path(spec["model_path"]).expanduser()
+        model = Path(model_path or spec["model_path"]).expanduser()
         if not model.is_file():
             raise FileNotFoundError(f"MACE checkpoint not found: {model}. Run train-mace first.")
         return MACECalculator(model_paths=str(model), device=device, default_dtype=dtype)
