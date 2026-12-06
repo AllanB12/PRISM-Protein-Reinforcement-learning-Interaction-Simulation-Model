@@ -16,16 +16,18 @@
     "benchmark_molecules": 200,
     "collect_audit_every": 4,
     "collect_dft_probability": 0.3,
-    "closed_loop_molecules": 10,
+    "closed_loop_molecules": 20,
     "rl_min_atoms": 8,
     "rl_max_atoms": 30,
     "evaluation_policies": [
       "always-dft",
       "always-mlff",
-      "threshold",
-      "random",
-      "uncertainty",
-      "dqn"
+      "dqn:0.4",
+      "uncertainty:0.73144",
+      "dqn:0.3",
+      "uncertainty:0.450133",
+      "dqn:0.2",
+      "uncertainty:0.310861"
     ],
     "collect_valid_molecules": 40
   },

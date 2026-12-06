@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 # Reference categorical palette, fixed slot order (validated: CVD and normal-vision separation
 # pass; three slots are below 3:1 on white, so every line is also direct-labelled, has its own
 # marker shape, and the numbers ship as tables).
-LABEL_AT = {"uncertainty": 0.30, "threshold": 0.55, "random": 0.75, "oracle": 0.88}  # stagger direct labels
+LABEL_AT = {"uncertainty": 0.62, "threshold": 0.55, "random": 0.75, "oracle": 0.88}  # stagger direct labels
 METHODS = {   # family -> (label, color, marker)
     "dqn": ("RL agent (DQN)", "#257de0", "o"),
     "uncertainty": ("Uncertainty threshold (on-the-fly)", "#f47230", "s"),
@@ -87,7 +87,7 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
             ax.plot(pts[:, 0] * 100, pts[:, 1], lw=0, **style)
             ci_key = {"force_rmse_used_eV_A": "force_rmse_ci95", "bad_step_fraction": "bad_step_ci95"}[key]
             for r in rows:   # 95% bootstrap interval over held-out trajectories
-                if r["family"] == "dqn" and ci_key in r:
+                if r["family"] == "dqn" and ci_key in r and 0.0 < r["dft_fraction"] < 1.0:
                     lo, hi = r[ci_key]
                     ax.plot([r["dft_fraction"] * 100] * 2, [lo, hi], color=color, lw=1.5, zorder=2)
             ymax = max(r[key] for r in rows) or 1.0
@@ -104,7 +104,8 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
         else:
             ax.plot(pts[:, 0] * 100, pts[:, 1], lw=2, **style)
             x, y = label_point(pts, LABEL_AT[family])
-            ax.annotate(label.split(" (")[0], (x * 100, y), xytext=(6, 6),
+            below = family == "uncertainty"   # above it sit the RL agents' labels
+            ax.annotate(label.split(" (")[0], (x * 100, y), xytext=(8, -16) if below else (6, 6),
                         textcoords="offset points", fontsize=9, color=TEXT)
     if mlff:
         ax.plot([0], [mlff[key]], marker="o", ms=8, color=REFERENCE_GRAY, mec="white", mew=1.2, zorder=4)
@@ -183,7 +184,7 @@ def write_table(rows, stem: Path, title: str):
     if not rows:
         return ""
     keys = list(rows[0])
-    with open(stem.with_suffix(".csv"), "w", newline="") as fh:
+    with open(stem.with_suffix(".csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=keys)
         w.writeheader()
         w.writerows(rows)
@@ -243,7 +244,7 @@ def main():
                 for r in bench["results"]]
         report.append(write_table(cp2k, args.out / "cp2k_settings", f"CP2K cost per MD step ({bench['ranks']} MPI ranks)"))
 
-    (args.out / "results.md").write_text("\n".join(report))
+    (args.out / "results.md").write_text("\n".join(report), encoding="utf-8")
     print("Wrote", sorted(p.name for p in args.out.iterdir()))
 
 
