@@ -20,7 +20,7 @@ FAMILY=${1:?Pass the family: spice or mdcath}
 cd "$SLURM_SUBMIT_DIR"
 source wulver/env.sh
 
-run() { python -u prism.py --config config.wulver.json "$@" --family "$FAMILY"; }
+run() { python -u prism.py --config "$PRISM_CONFIG" "$@" --family "$FAMILY"; }
 run inspect
 run prepare
 run train-mace

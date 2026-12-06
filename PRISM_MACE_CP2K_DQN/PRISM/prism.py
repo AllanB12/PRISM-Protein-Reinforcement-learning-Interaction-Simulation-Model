@@ -1,6 +1,7 @@
 """PRISM entry point. All user-adjustable settings live in config.json.
 
-Commands: inspect, prepare, train-mace, collect, train-dqn, simulate, evaluate, export.
+Commands: inspect, prepare, train-mace, benchmark-mace, collect, train-dqn, replay-eval,
+evaluate, simulate, export.
 """
 from __future__ import annotations
 
@@ -74,11 +75,6 @@ def mace_member(cfg: dict, family: str, member: int | None):
             int(cfg["seed"]) + member)
 
 
-def ensemble_paths(cfg: dict, family: str) -> list[Path]:
-    size = int(cfg["mace"][family].get("ensemble_size", 0))
-    return [mace_member(cfg, family, k)[2] for k in range(size)]
-
-
 def train_mace(cfg: dict, family: str, member: int | None = None):
     """Use the official MACE command, keeping third-party training code out of PRISM."""
     executable = shutil.which("mace_run_train")
@@ -125,17 +121,33 @@ def train_mace(cfg: dict, family: str, member: int | None = None):
     print(f"Trained MACE checkpoint saved to {dest}")
 
 
-def policy_by_name(kind: str, cfg: dict, family: str, *, seed: int):
+def policy_by_name(spec: str, cfg: dict, family: str, *, seed: int):
+    """Policies are 'name' or 'name:value'. Every rule reads only the observation, so the same
+    policy runs in closed-loop simulation and in offline replay.
+
+      always-mlff, always-dft
+      random[:p]          DFT with probability p (default 0.5)
+      threshold[:F]       DFT when the largest cheap force exceeds F eV/A
+      uncertainty[:U]     DFT when the largest per-atom ensemble spread exceeds U eV/A;
+                          the on-the-fly / FLARE-style decision rule (without retraining)
+      dqn[:W]             trained agent; W selects dqn_cw<W>.pt from a cost-weight sweep
+    """
+    from engines import IDX_FORCE_MAX, IDX_UNC_MAX, UNC_SCALE
+    kind, _, value = spec.partition(":")
+    scale = float(cfg["rl"]["force_scale_eV_A"])
     if kind == "dqn":
         from dqn import policy_from_checkpoint
-        filename = Path(cfg["output_dir"]) / family / "dqn.pt"
+        filename = Path(cfg["output_dir"]) / family / (f"dqn_cw{value}.pt" if value else "dqn.pt")
         if not filename.is_file():
             raise FileNotFoundError(f"Missing {filename}; run collect, then train-dqn")
-        return policy_from_checkpoint(filename, cfg)
+        choose = policy_from_checkpoint(filename, cfg)
+        choose.name = spec
+        return choose
     if kind == "random":
+        p_dft = float(value) if value else 0.5
         rng = random.Random(seed)
         def choose(_obs, _forces):
-            return rng.randrange(2)
+            return int(rng.random() < p_dft)
     elif kind == "always-mlff":
         def choose(_obs, _forces):
             return 0
@@ -143,24 +155,48 @@ def policy_by_name(kind: str, cfg: dict, family: str, *, seed: int):
         def choose(_obs, _forces):
             return 1
     elif kind == "threshold":
-        cutoff = float(cfg["rl"]["threshold_force_eV_A"])
-        def choose(_obs, forces):
-            return int(np.max(np.linalg.norm(forces, axis=1)) > cutoff)
+        cutoff = float(value) if value else float(cfg["rl"]["threshold_force_eV_A"])
+        def choose(obs, _forces):
+            return int(obs[IDX_FORCE_MAX] * scale > cutoff)
+    elif kind == "uncertainty":
+        tau = float(value) if value else float(cfg["rl"]["uncertainty_threshold_eV_A"])
+        def choose(obs, _forces):
+            return int(obs[IDX_UNC_MAX] * UNC_SCALE > tau)
     else:
-        raise ValueError(f"Unknown policy: {kind}")
-    choose.name = kind
+        raise ValueError(f"Unknown policy: {spec}")
+    choose.name = spec
     return choose
+
+
+def rl_molecules(cfg: dict, family: str, split: str, count: int | None) -> list:
+    """Molecules CP2K can run: have charge/spin metadata and rl_min_atoms..rl_max_atoms atoms.
+    Deterministic order (the dataset partition), so every job and shard sees the same list."""
+    path = Path(cfg["systems_file"])
+    systems = json.loads(path.read_text()) if path.is_file() else {}
+    lo = int(cfg["data"].get("rl_min_atoms", 1))
+    hi = min(int(cfg["data"].get("rl_max_atoms", cfg["cp2k"]["max_atoms"])), int(cfg["cp2k"]["max_atoms"]))
+    chosen = []
+    for mol in split_data(cfg, family)[split]:
+        if mol.key not in systems:
+            continue
+        with np.load(mol.path) as npz:
+            n = len(npz["z"])
+        if lo <= n <= hi:
+            chosen.append(mol)
+            if count and len(chosen) >= count:
+                break
+    return chosen
 
 
 def single_run(cfg: dict, family: str, molecule: str, split: str, frame: int,
                policy_name: str, steps: int, audit: bool, seed: int):
-    from engines import make_mace, simulate
+    from engines import make_cheap, simulate
     splits = split_data(cfg, family)
     matches = [m for m in splits[split] if m.name == molecule]
     if not matches:
         raise ValueError(f"Molecule '{molecule}' not found in {family}/{split}; use inspect")
     sample = frame_one(matches[0], frame)
-    cheap = make_mace(cfg, family)
+    cheap = make_cheap(cfg, family)
     policy = policy_by_name(policy_name, cfg, family, seed=seed)
     result = simulate(cfg, sample, cheap, policy, audit=audit, seed=seed, steps=steps)
     run_id = record(Path(cfg["output_dir"]) / "simulations.sqlite", result)
@@ -216,68 +252,183 @@ def benchmark_mace(cfg: dict, family: str, member: int | None = None):
     print(json.dumps({k: v for k, v in report.items() if k != "molecules"}, indent=2))
 
 
-def collect(cfg: dict, family: str):
-    """Real DFT at every collected state, both for chosen action and counterfactual audit.
+def collect(cfg: dict, family: str, split: str | None = None, shard: int = 0, num_shards: int = 1):
+    """CP2K-audited trajectories under a random behaviour policy, split across shards.
 
-    This is intentionally costly. Training never exposes the audit force to its
-    policy before action selection. No fabricated 'DFT proxy' is used.
+    train/valid: data.collect_steps steps, audited every data.collect_audit_every steps.
+    test: data.evaluation_steps steps, audited at EVERY step; these feed replay-eval.
+    Each shard saves after every molecule, so a timeout loses at most one molecule, and a
+    molecule that fails in CP2K is logged and skipped. The policy never sees DFT before acting.
     """
-    from engines import make_mace, simulate
+    from engines import make_cheap, simulate
     from dqn import save_transitions
-    splits = split_data(cfg, family)
-    cheap = make_mace(cfg, family)
-    destination = Path(cfg["output_dir"]) / family
-    for split in ("train", "valid"):
-        examples = selected(splits[split], cfg["data"]["collect_molecules_per_split"])
-        transitions = []
-        for index, mol in enumerate(examples):
+    if not 0 <= shard < num_shards:
+        raise ValueError("Need 0 <= shard < num_shards")
+    d = cfg["data"]
+    counts = {"train": d["collect_molecules_per_split"], "valid": d["collect_molecules_per_split"],
+              "test": d["evaluation_molecules"]}
+    cheap = make_cheap(cfg, family)
+    folder = Path(cfg["output_dir"]) / family
+    for part in ([split] if split else ["train", "valid"]):
+        steps = d["evaluation_steps"] if part == "test" else d["collect_steps"]
+        audit_every = 1 if part == "test" else int(d.get("collect_audit_every", 1))
+        behaviour = f"random:{d.get('collect_dft_probability', 0.5)}"
+        mols = list(enumerate(rl_molecules(cfg, family, part, counts[part])))[shard::num_shards]
+        tag = f"{part}_s{shard:03d}of{num_shards:03d}"
+        out = folder / "transitions" / f"{tag}.npz"
+        transitions, extras = [], {"mse": [], "unsafe": [], "step": [], "traj": []}
+        print(f"{tag}: {len(mols)} molecules, {steps} steps, audit every {audit_every}", flush=True)
+        for index, mol in mols:
             sample = frame_one(mol, index=0)
-            if len(sample["z"]) > int(cfg["cp2k"]["max_atoms"]):
-                print(f"SKIP {mol.key}: {len(sample['z'])} atoms exceeds DFT limit")
+            try:
+                policy = policy_by_name(behaviour, cfg, family, seed=cfg["seed"] + index)
+                result = simulate(cfg, sample, cheap, policy, audit=True, seed=int(cfg["seed"] + index),
+                                  steps=steps, store_positions=False, audit_every=audit_every)
+            except Exception as exc:   # one bad molecule (e.g. SCF failure) must not end the shard
+                print(f"FAILED {mol.key}: {exc!r}", flush=True)
                 continue
-            policy = policy_by_name("random", cfg, family, seed=cfg["seed"] + index)
-            result = simulate(cfg, sample, cheap, policy, audit=True,
-                              seed=int(cfg["seed"] + index), steps=cfg["data"]["collect_steps"],
-                              store_positions=False)
             transitions.extend(result["transitions"])
-            record(Path(cfg["output_dir"]) / "simulations.sqlite", result)
-            print(f"Collected {split}: {mol.key}, {len(result['transitions'])} steps")
-        if not transitions:
-            raise RuntimeError(f"No {split} trajectories collected. Verify CP2K metadata "
-                               "and size limit, or use smaller molecules.")
-        save_transitions(destination / f"{split}_transitions.npz", transitions)
-        print(f"Saved {len(transitions)} audited transitions for {split}")
+            for rec in result["records"]:
+                extras["mse"].append(rec["mse"])
+                extras["unsafe"].append(rec["unsafe"])
+                extras["step"].append(rec["step"])
+                extras["traj"].append(index)
+            record(folder / "runs" / f"{tag}.sqlite", result)
+            if transitions:
+                save_transitions(out, transitions, **extras)
+            s = result["summary"]
+            print(f"{part} {mol.key}: {s['atoms']} atoms, {s['steps']} steps, {s['dft_selected']} DFT + "
+                  f"{s['dft_audits']} audits, {s['selected_wall_seconds'] + s['audit_wall_seconds']:.0f} s",
+                  flush=True)
+        print(f"Saved {len(transitions)} audited transitions to {out}" if transitions
+              else f"WARNING: no transitions for {tag}", flush=True)
 
 
-def train_dqn(cfg: dict, family: str):
+def transition_files(cfg: dict, family: str, part: str) -> list[Path]:
+    folder = Path(cfg["output_dir"]) / family
+    files = sorted((folder / "transitions").glob(f"{part}_s*.npz"))
+    legacy = folder / f"{part}_transitions.npz"
+    return files or ([legacy] if legacy.is_file() else [])
+
+
+def train_dqn(cfg: dict, family: str, cost_weight: float | None = None):
+    import copy
     from dqn import train
     folder = Path(cfg["output_dir"]) / family
-    report = train(cfg, folder / "train_transitions.npz", folder / "valid_transitions.npz",
-                   folder / "dqn.pt")
-    (folder / "dqn_training.json").write_text(json.dumps(report, indent=2))
+    tag = ""
+    if cost_weight is not None:
+        cfg = copy.deepcopy(cfg)
+        cfg["reward"]["cost_weight"] = cost_weight
+        tag = f"_cw{cost_weight:g}"
+    train_files, valid_files = transition_files(cfg, family, "train"), transition_files(cfg, family, "valid")
+    if not train_files or not valid_files:
+        raise FileNotFoundError(f"No train/valid transitions under {folder}; run collect first")
+    report = train(cfg, train_files, valid_files, folder / f"dqn{tag}.pt")
+    report["cost_weight"] = cfg["reward"]["cost_weight"]
+    (folder / f"dqn_training{tag}.json").write_text(json.dumps(report, indent=2))
     print({key: val for key, val in report.items() if key != "history"})
     print("Held-out Bellman loss is a diagnostic, NOT evidence of better online MD.")
 
 
-def evaluate(cfg: dict, family: str):
-    from engines import make_mace, simulate
-    mols = selected(split_data(cfg, family)["test"], cfg["data"]["evaluation_molecules"])
+def replay_eval(cfg: dict, family: str):
+    """Offline comparison of decision rules on the fully audited held-out test trajectories.
+
+    Every rule decides on the SAME recorded states, so DFT use and force error are directly
+    comparable, and thresholds can be swept for free. Each rule's own history (last action,
+    last observed gap) is replayed into its observation. Limitation: the states come from the
+    behaviour policy's trajectory, so feedback of a rule's choices on the dynamics is not
+    captured; closed-loop `evaluate` runs check a few operating points for that.
+    """
+    import copy
+    from dqn import read_arrays
+    from engines import IDX_FORCE_MAX, IDX_HAS_GAP, IDX_LAST_ACTION, IDX_LAST_GAP, IDX_UNC_MAX, UNC_SCALE
+    folder = Path(cfg["output_dir"]) / family
+    files = transition_files(cfg, family, "test")
+    if not files:
+        raise FileNotFoundError(f"No test transitions under {folder}; run collect --split test")
+    data = read_arrays(files)
+    if "mse" not in data:
+        raise ValueError("Test transitions lack raw records; re-collect with this version")
+    order = np.lexsort((data["step"], data["traj"]))
+    s, mse, traj = data["s"][order], data["mse"][order].astype(float), data["traj"][order]
+    rmse = np.sqrt(mse)
+    scale = float(cfg["rl"]["force_scale_eV_A"])
+    bad = float(cfg["rl"].get("bad_step_rmse_eV_A", 0.5))
+    cpu = copy.deepcopy(cfg)
+    cpu["device"] = "cpu"
+    quantiles = np.linspace(0.05, 0.95, 19)
+    specs = ["always-mlff", "always-dft"] + [f"random:{p:.1f}" for p in np.arange(0.1, 1.0, 0.1)]
+    specs += [f"threshold:{v:.6g}" for v in np.unique(np.quantile(s[:, IDX_FORCE_MAX] * scale, quantiles))]
+    specs += [f"uncertainty:{v:.6g}" for v in np.unique(np.quantile(s[:, IDX_UNC_MAX] * UNC_SCALE, quantiles))]
+    specs += ["dqn:" + p.stem[len("dqn_cw"):] for p in sorted(folder.glob("dqn_cw*.pt"))]
+    if (folder / "dqn.pt").is_file():
+        specs.append("dqn")
+    oracle = [("oracle", float(v)) for v in np.unique(np.quantile(rmse, quantiles))]
+
+    def score(name, actions):
+        used = np.where(actions == 1, 0.0, mse)
+        return {"policy": name, "family": name.split(":")[0], "steps": int(len(actions)),
+                "trajectories": int(len(np.unique(traj))), "dft_fraction": float(actions.mean()),
+                "force_rmse_used_eV_A": float(np.sqrt(used.mean())),
+                "bad_step_fraction": float(np.mean((actions == 0) & (rmse > bad)))}
+
+    rows = []
+    for spec in specs:
+        choose = policy_by_name(spec, cpu, family, seed=int(cfg["seed"]))
+        actions = np.zeros(len(s), dtype=int)
+        last_gap, last_action = None, 0
+        for i in range(len(s)):
+            if i == 0 or traj[i] != traj[i - 1]:
+                last_gap, last_action = None, 0
+            obs = s[i].copy()
+            obs[IDX_LAST_GAP] = 0.0 if last_gap is None else np.sqrt(max(last_gap, 0.0)) / scale
+            obs[IDX_HAS_GAP] = float(last_gap is not None)
+            obs[IDX_LAST_ACTION] = float(last_action)
+            actions[i] = int(choose(obs, None))
+            last_gap = mse[i] if actions[i] else None
+            last_action = actions[i]
+        rows.append(score(spec, actions))
+    for name, v in oracle:   # knows the true error: an upper bound, not a usable method
+        rows.append(score(f"oracle:{v:.6g}", (rmse > v).astype(int)))
+    report = {"family": family, "files": [str(f) for f in files], "bad_step_rmse_eV_A": bad,
+              "note": "Decisions replayed on fixed, fully audited held-out trajectories.", "rows": rows}
+    (folder / "replay_eval.json").write_text(json.dumps(report, indent=2))
+    print(f"{'policy':<24}{'DFT frac':>10}{'RMSE used':>11}{'bad steps':>11}")
+    for r in rows:
+        print(f"{r['policy']:<24}{r['dft_fraction']:>10.3f}{r['force_rmse_used_eV_A']:>11.4f}{r['bad_step_fraction']:>11.3f}")
+    print(f"{len(s)} steps on {len(np.unique(traj))} held-out trajectories -> {folder / 'replay_eval.json'}")
+
+
+def evaluate(cfg: dict, family: str, shard: int = 0, num_shards: int = 1):
+    """Closed-loop runs: each policy drives its own trajectory, audited by CP2K at every step,
+    and positions are compared with the always-DFT trajectory. Policies: data.evaluation_policies."""
+    from engines import make_cheap, simulate
+    mols = list(enumerate(rl_molecules(cfg, family, "test", cfg["data"].get("closed_loop_molecules", 2))))
+    mols = mols[shard::num_shards]
     if not mols:
-        raise ValueError("No held-out test molecules were provided")
-    cheap = make_mace(cfg, family)
+        raise ValueError("No held-out test molecules for this shard")
+    cheap = make_cheap(cfg, family)
+    names = cfg["data"].get("evaluation_policies",
+                            ["always-dft", "always-mlff", "threshold", "random", "uncertainty", "dqn"])
+    if names[0] != "always-dft":
+        raise ValueError("evaluation_policies must start with always-dft (the reference trajectory)")
+    folder = Path(cfg["output_dir"]) / family
     summaries = []
-    for index, mol in enumerate(mols):
+    for index, mol in mols:
         sample = frame_one(mol, index=0)
-        if len(sample["z"]) > int(cfg["cp2k"]["max_atoms"]):
-            print(f"SKIP {mol.key}: exceeds DFT atom limit")
-            continue
         outputs = {}
-        for name in ("always-dft", "always-mlff", "threshold", "random", "dqn"):
+        for name in names:
             policy = policy_by_name(name, cfg, family, seed=cfg["seed"] + index)
-            result = simulate(cfg, sample, cheap, policy, audit=True,
-                              seed=int(cfg["seed"] + index), steps=cfg["data"]["evaluation_steps"])
-            record(Path(cfg["output_dir"]) / "simulations.sqlite", result)
+            try:
+                result = simulate(cfg, sample, cheap, policy, audit=True,
+                                  seed=int(cfg["seed"] + index), steps=cfg["data"]["evaluation_steps"])
+            except Exception as exc:
+                print(f"FAILED {mol.key} {name}: {exc!r}", flush=True)
+                continue
+            record(folder / "runs" / f"eval_s{shard:03d}of{num_shards:03d}.sqlite", result)
             outputs[name] = result
+        if "always-dft" not in outputs:
+            continue
         reference = outputs["always-dft"]["positions"]
         for name, result in outputs.items():
             other = result["positions"]
@@ -286,11 +437,11 @@ def evaluate(cfg: dict, family: str):
                                                         np.array(other[:k])) ** 2)))
             summaries.append({**result["summary"], "positions_rmse_vs_dft_A": displacement_rmse,
                               "trajectory_compared_steps": k - 1})
+        print(json.dumps([x for x in summaries if x["molecule"] == mol.key], indent=1), flush=True)
     if not summaries:
         raise RuntimeError("No test systems satisfy CP2K size/metadata constraints")
-    folder = Path(cfg["output_dir"]) / family
-    (folder / "evaluation.json").write_text(json.dumps(summaries, indent=2))
-    print(json.dumps(summaries, indent=2))
+    name = "evaluation.json" if num_shards == 1 else f"evaluation_s{shard:03d}of{num_shards:03d}.json"
+    (folder / name).write_text(json.dumps(summaries, indent=2))
     print("Evaluation performs CP2K audits on every visited state; audit time is NOT deployment cost.")
 
 
@@ -298,19 +449,29 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
     sub = ap.add_subparsers(dest="command", required=True)
-    for name in ("inspect", "prepare", "train-mace", "benchmark-mace", "collect", "train-dqn", "evaluate", "simulate"):
+    for name in ("inspect", "prepare", "train-mace", "benchmark-mace", "collect", "train-dqn", "evaluate", "simulate",
+                 "replay-eval"):
         p = sub.add_parser(name)
         p.add_argument("--family", required=True, choices=("mdcath", "spice"))
         if name in ("train-mace", "benchmark-mace"):
             p.add_argument("--member", type=int, default=None,
                            help="ensemble member k (seed + k) instead of the single model")
+        if name in ("collect", "evaluate"):
+            p.add_argument("--shard", type=int, default=0)
+            p.add_argument("--num-shards", type=int, default=1)
+        if name == "collect":
+            p.add_argument("--split", default=None, choices=("train", "valid", "test"),
+                           help="default: train and valid")
+        if name == "train-dqn":
+            p.add_argument("--cost-weight", type=float, default=None,
+                           help="override reward.cost_weight; writes dqn_cw<W>.pt")
         if name == "simulate":
             p.add_argument("--molecule", required=True)
             p.add_argument("--split", default="test", choices=("train", "valid", "test"))
             p.add_argument("--frame", type=int, default=0)
             p.add_argument("--steps", type=int, default=None)
             p.add_argument("--policy", default="dqn",
-                           choices=("dqn", "always-mlff", "always-dft", "threshold", "random"))
+                           help="always-mlff, always-dft, random[:p], threshold[:F], uncertainty[:U], dqn[:W]")
             p.add_argument("--audit", action="store_true", help="DFT on every step, even when MLFF selected")
     p = sub.add_parser("export")
     p.add_argument("--output", default="llm_export.json")
@@ -320,9 +481,10 @@ def main():
     elif args.command == "prepare": prepare(cfg, args.family)
     elif args.command == "train-mace": train_mace(cfg, args.family, args.member)
     elif args.command == "benchmark-mace": benchmark_mace(cfg, args.family, args.member)
-    elif args.command == "collect": collect(cfg, args.family)
-    elif args.command == "train-dqn": train_dqn(cfg, args.family)
-    elif args.command == "evaluate": evaluate(cfg, args.family)
+    elif args.command == "collect": collect(cfg, args.family, args.split, args.shard, args.num_shards)
+    elif args.command == "train-dqn": train_dqn(cfg, args.family, args.cost_weight)
+    elif args.command == "evaluate": evaluate(cfg, args.family, args.shard, args.num_shards)
+    elif args.command == "replay-eval": replay_eval(cfg, args.family)
     elif args.command == "simulate":
         single_run(cfg, args.family, args.molecule, args.split, args.frame, args.policy,
                    args.steps or cfg["simulation"]["steps"], args.audit, cfg["seed"])

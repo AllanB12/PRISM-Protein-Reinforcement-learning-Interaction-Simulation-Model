@@ -45,13 +45,24 @@ if [ -z "${PRISM_NO_ACTIVATE:-}" ]; then
 fi
 _prism_restore
 
-# config.json stays the single place to tune settings; this copy only swaps in cluster paths.
+# config.json stays the single place to tune settings; the copy only swaps in cluster paths.
+# Each Slurm job gets its own copy ($PRISM_CONFIG): many jobs start at once, and GPU jobs (no
+# CP2K command) must not overwrite the copy a CP2K job is about to read. Writes are atomic.
+# config.wulver.json is still written for interactive use and for jobs submitted earlier.
+export PRISM_CONFIG=${SLURM_JOB_ID:+.config.wulver.$SLURM_JOB_ID.json}
+export PRISM_CONFIG=${PRISM_CONFIG:-config.wulver.json}
 python - <<'EOF'
 import json, os
 cfg = json.load(open("config.json"))
 cfg["data_root"] = os.environ["PRISM_DATA"]
 if os.environ.get("PRISM_CP2K_COMMAND"):
     cfg["cp2k"]["command"] = os.environ["PRISM_CP2K_COMMAND"]
-json.dump(cfg, open("config.wulver.json", "w"), indent=2)
+if os.environ.get("PRISM_OUTPUT_DIR"):        # e.g. outputs_smoke for the smoke test
+    cfg["output_dir"] = os.environ["PRISM_OUTPUT_DIR"]
+for name in {os.environ["PRISM_CONFIG"], "config.wulver.json"}:
+    tmp = f"{name}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.replace(tmp, name)
 EOF
-echo "PRISM env: data=$PRISM_DATA  conda=$PRISM_ENV  cp2k=${PRISM_CP2K_COMMAND:-not loaded}"
+echo "PRISM env: data=$PRISM_DATA  conda=$PRISM_ENV  cp2k=${PRISM_CP2K_COMMAND:-not loaded}  config=$PRISM_CONFIG"

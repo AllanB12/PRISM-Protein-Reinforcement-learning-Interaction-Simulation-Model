@@ -9,11 +9,24 @@
     "prepare_molecules_per_split": 1000,
     "prepare_frames_per_molecule": 5,
     "max_atoms_for_mace": 1200,
-    "collect_molecules_per_split": 2,
-    "collect_steps": 8,
-    "evaluation_molecules": 2,
-    "evaluation_steps": 12,
-    "benchmark_molecules": 200
+    "collect_molecules_per_split": 24,
+    "collect_steps": 40,
+    "evaluation_molecules": 24,
+    "evaluation_steps": 40,
+    "benchmark_molecules": 200,
+    "collect_audit_every": 2,
+    "collect_dft_probability": 0.3,
+    "closed_loop_molecules": 4,
+    "rl_min_atoms": 8,
+    "rl_max_atoms": 30,
+    "evaluation_policies": [
+      "always-dft",
+      "always-mlff",
+      "threshold",
+      "random",
+      "uncertainty",
+      "dqn"
+    ]
   },
   "mace": {
     "spice": {
@@ -55,7 +68,7 @@
   },
   "simulation": {
     "steps": 25,
-    "timestep_fs": 0.25,
+    "timestep_fs": 0.5,
     "temperature_K": 300,
     "use_source_temperature": true,
     "max_step_displacement_A": 0.4,
@@ -82,6 +95,8 @@
     "early_stop_updates": 400,
     "minimum_improvement": 1e-05,
     "threshold_force_eV_A": 15.0,
-    "force_scale_eV_A": 10.0
+    "force_scale_eV_A": 10.0,
+    "uncertainty_threshold_eV_A": 0.3,
+    "bad_step_rmse_eV_A": 0.5
   }
 }

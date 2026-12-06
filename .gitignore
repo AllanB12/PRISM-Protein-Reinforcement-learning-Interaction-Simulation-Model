@@ -37,3 +37,5 @@ molecule_db/
 
 # Job logs and result summaries copied down from Wulver
 wulver_results/
+# Per-job config copies written by wulver/env.sh
+.config.wulver.*.json

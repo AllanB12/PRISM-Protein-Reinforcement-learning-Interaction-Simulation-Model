@@ -15,4 +15,4 @@ set -euo pipefail
 FAMILY=${1:?Pass the family: spice or mdcath}
 cd "$SLURM_SUBMIT_DIR"
 source wulver/env.sh
-python -u prism.py --config config.wulver.json prepare --family "$FAMILY"
+python -u prism.py --config "$PRISM_CONFIG" prepare --family "$FAMILY"

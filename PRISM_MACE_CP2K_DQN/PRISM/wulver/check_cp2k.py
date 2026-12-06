@@ -3,6 +3,7 @@
 Run after `source wulver/env.sh cp2k` (it reads cp2k.command from config.wulver.json).
 """
 import json
+import os
 import time
 from pathlib import Path
 import sys
@@ -13,7 +14,7 @@ from ase.build import molecule
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # engines.py is one level up
 from engines import calculate, make_atoms, make_cp2k  # noqa: E402
 
-cfg = json.loads(Path("config.wulver.json").read_text())
+cfg = json.loads(Path(os.environ.get("PRISM_CONFIG", "config.wulver.json")).read_text())
 cfg["output_dir"] = str(Path("outputs").resolve())
 water = molecule("H2O")
 system = {"charge": 0, "multiplicity": 1, "pbc": [False] * 3}

@@ -22,7 +22,7 @@ TARGET_ATOMS = (15, 30, 50)
 # (cutoff Ry, vacuum margin A); the first is the current config and the reference.
 SETTINGS = [(400, 8.0), (400, 5.0), (300, 5.0)]
 
-cfg = read_config("config.wulver.json")
+cfg = read_config(os.environ.get("PRISM_CONFIG", "config.wulver.json"))
 systems = json.loads(Path(cfg["systems_file"]).read_text())
 pool = []
 for mol in selected(split_data(cfg, "spice")["test"], 600):

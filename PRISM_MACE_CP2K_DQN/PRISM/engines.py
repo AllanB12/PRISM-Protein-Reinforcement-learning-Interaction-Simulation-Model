@@ -17,7 +17,12 @@ import numpy as np
 
 
 # Fixed-length and molecule-size-independent observation (no DFT information at choice time).
-OBS_SIZE = 19
+# 0-18: Allan's original features. 19-20: MACE ensemble force spread (mean, max over atoms).
+OBS_SIZE = 21
+IDX_FORCE_MAX = 3        # max |F| / force_scale
+IDX_LAST_GAP, IDX_HAS_GAP, IDX_LAST_ACTION = 9, 10, 11
+IDX_UNC_MEAN, IDX_UNC_MAX = 19, 20
+UNC_SCALE = 1.0          # eV/A; ensemble spreads are typically 0.01-1 eV/A
 
 
 def resolve_device(device: str) -> str:
@@ -48,6 +53,41 @@ def make_mace(config: dict, family: str, model_path: str | Path | None = None):
     if backend == "mp":
         return mace_mp(model=spec.get("foundation", "medium"), device=device, default_dtype=dtype)
     raise ValueError("mace backend must be trained, off, or mp")
+
+
+def ensemble_paths(config: dict, family: str) -> list[Path]:
+    """Model files of the MACE ensemble (prism.py train-mace --member k writes them here)."""
+    size = int(config["mace"][family].get("ensemble_size", 0))
+    folder = Path(config["output_dir"]) / family / "ensemble"
+    return [folder / f"m{k}.model" for k in range(size)]
+
+
+def make_cheap(config: dict, family: str):
+    """The cheap force model used in simulations.
+
+    With mace.<family>.ensemble_size > 0 this is MACE's committee calculator over the ensemble:
+    forces are the member mean and results["forces_var"] gives the spread used as uncertainty
+    (the on-the-fly / FLARE-style signal). Otherwise the single trained model, with no spread.
+    """
+    paths = ensemble_paths(config, family)
+    if not paths:
+        return make_mace(config, family)
+    missing = [str(p) for p in paths if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Ensemble members missing: {missing}. Run wulver/ensemble.sbatch "
+                                f"or set mace.{family}.ensemble_size to 0.")
+    from mace.calculators import MACECalculator
+    spec = config["mace"][family]
+    return MACECalculator(model_paths=[str(p) for p in paths], device=resolve_device(config["device"]),
+                          default_dtype=spec.get("dtype", "float32"))
+
+
+def force_uncertainty(calc, n_atoms: int) -> np.ndarray:
+    """Per-atom ensemble spread |std(F)| in eV/A from the last calculation; zeros for one model."""
+    var = getattr(calc, "results", {}).get("forces_var")
+    if var is None:
+        return np.zeros(n_atoms)
+    return np.sqrt(np.sum(np.asarray(var, dtype=np.float64), axis=1))
 
 
 def get_system(config: dict, molecule_key: str, z: np.ndarray) -> dict:
@@ -147,7 +187,7 @@ def calculate(calc, atoms):
 
 
 def observe(atoms, cheap_forces: np.ndarray, step: int, steps: int, last_gap: float | None,
-            last_action: int, config: dict) -> np.ndarray:
+            last_action: int, config: dict, uncertainty: np.ndarray | None = None) -> np.ndarray:
     """Only available information goes into the DQN state. No current DFT reference."""
     f = np.linalg.norm(cheap_forces, axis=1)
     velocities = np.linalg.norm(atoms.get_velocities(), axis=1)
@@ -171,6 +211,8 @@ def observe(atoms, cheap_forces: np.ndarray, step: int, steps: int, last_gap: fl
         0.0 if last_gap is None else math.sqrt(max(last_gap, 0)) / scale,
         float(last_gap is not None), float(last_action),
         *composition,
+        0.0 if uncertainty is None else float(np.mean(uncertainty)) / UNC_SCALE,
+        0.0 if uncertainty is None else float(np.max(uncertainty)) / UNC_SCALE,
     ], dtype=np.float32)
     return np.clip(vec, -20, 20)
 
@@ -185,14 +227,19 @@ def reward(mse: float, action: int, unsafe: bool, config: dict) -> float:
 
 
 def simulate(config: dict, frame: dict, cheap_calc, policy, *, audit: bool, seed: int,
-             steps: int, store_positions: bool = True):
+             steps: int, store_positions: bool = True, audit_every: int = 1):
     """Single-force-per-step leapfrog (velocity-Verlet-equivalent) integration.
 
     In audit mode CP2K provides the ground truth at EVERY visited coordinate;
     this incurs real CP2K compute even when the policy selected MLFF. The DFT
     result is never exposed to policy before its action; audited gap only affects
     reward and export, not the next observation unless DFT was selected.
+    audit_every=k audits only every k-th step, so longer trajectories cost fewer DFT calls.
+    Each transition has a matching entry in "records" with the raw reward ingredients
+    (force MSE of the cheap model, action, instability) so rewards can be recomputed offline.
     """
+    if audit_every < 1:
+        raise ValueError("audit_every must be >= 1")
     from ase import units
     from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
 
@@ -213,20 +260,21 @@ def simulate(config: dict, frame: dict, cheap_calc, policy, *, audit: bool, seed
     min_pair_distance = float(config["simulation"]["min_pair_distance_A"])
     momentum_half = None
     last_gap, last_action = None, 0
-    history, transitions = [], []
+    history, transitions, records = [], [], []
     positions = [atoms.get_positions().copy()] if store_positions else []
     policy_name = getattr(policy, "name", "custom")
     label = Path(config["output_dir"]) / "cp2k" / mol.replace("/", "_") / f"{policy_name}_{seed}"
     with ExitStack() as stack:
         dft_calc = None
         cheap_energy, cheap_force, cheap_time = calculate(cheap_calc, atoms)
+        cheap_unc = force_uncertainty(cheap_calc, len(atoms))
         for t in range(steps):
-            state = observe(atoms, cheap_force, t, steps, last_gap, last_action, config)
+            state = observe(atoms, cheap_force, t, steps, last_gap, last_action, config, cheap_unc)
             action = int(policy(state, cheap_force))
             if action not in (0, 1):
                 raise ValueError(f"Policy returned invalid action {action}")
             high_energy, high_force, dft_time = None, None, 0.0
-            if audit or action == 1:
+            if (audit and t % audit_every == 0) or action == 1:
                 if dft_calc is None:
                     dft_calc = stack.enter_context(make_cp2k(config, system, label))
                 high_energy, high_force, dft_time = calculate(dft_calc, atoms)
@@ -260,6 +308,7 @@ def simulate(config: dict, frame: dict, cheap_calc, policy, *, audit: bool, seed
                 "reward": step_reward, "unsafe": unsafe,
                 "mlff_seconds": cheap_time, "selected_dft_seconds": dft_time if action else 0.0,
                 "audit_dft_seconds": dft_time if not action else 0.0,
+                "uncertainty_max_eV_A": float(np.max(cheap_unc)),
             })
             # A DFT-observed model gap is available next step ONLY if action==DFT.
             last_gap = mse if action else None
@@ -269,15 +318,17 @@ def simulate(config: dict, frame: dict, cheap_calc, policy, *, audit: bool, seed
             # The next observation uses only MLFF, never a hidden DFT value.
             if not unsafe:
                 _, next_force, next_time = calculate(cheap_calc, atoms)
-                next_state = observe(atoms, next_force, t + 1, steps, last_gap, last_action, config)
+                next_unc = force_uncertainty(cheap_calc, len(atoms))
+                next_state = observe(atoms, next_force, t + 1, steps, last_gap, last_action, config, next_unc)
             else:
-                next_force, next_time = cheap_force, cheap_time
+                next_force, next_time, next_unc = cheap_force, cheap_time, cheap_unc
                 next_state = np.zeros(OBS_SIZE, dtype=np.float32)
             if step_reward is not None:
                 transitions.append((state, action, step_reward, next_state, bool(unsafe or t + 1 == steps)))
+                records.append({"step": t, "mse": float(mse), "unsafe": bool(unsafe)})
             if unsafe:
                 break
-            cheap_force, cheap_time = next_force, next_time
+            cheap_force, cheap_time, cheap_unc = next_force, next_time, next_unc
     summary = {
         "molecule": mol, "policy": policy_name, "atoms": len(frame["z"]), "seed": seed,
         "steps": len(history), "temperature_K": temperature, "timestep_fs": config["simulation"]["timestep_fs"],
@@ -285,10 +336,11 @@ def simulate(config: dict, frame: dict, cheap_calc, policy, *, audit: bool, seed
         "dft_audits": sum(h["action"] == "mlff" and h["audit_dft_seconds"] > 0 for h in history),
         "selected_wall_seconds": sum(h["mlff_seconds"] + h["selected_dft_seconds"] for h in history),
         "audit_wall_seconds": sum(h["audit_dft_seconds"] for h in history),
-        "force_rmse_eV_A": float(np.sqrt(np.mean([h["force_mse_eV2_A2"] for h in history])))
-            if audit and history else None,
+        "force_rmse_eV_A": float(np.sqrt(np.mean(audited)))
+            if audit and (audited := [h["force_mse_eV2_A2"] for h in history
+                                      if h["force_mse_eV2_A2"] is not None]) else None,
         "unstable": any(h["unsafe"] for h in history),
         "reference": "CP2K DFT" if audit else "not available on MLFF-only steps",
     }
     return {"summary": summary, "steps": history, "transitions": transitions,
-            "positions": positions}
+            "records": records, "positions": positions}

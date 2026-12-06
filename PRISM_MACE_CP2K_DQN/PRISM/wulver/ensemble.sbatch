@@ -22,6 +22,6 @@ K=${SLURM_ARRAY_TASK_ID:?Submit with sbatch so the array sets SLURM_ARRAY_TASK_I
 cd "$SLURM_SUBMIT_DIR"
 source wulver/env.sh
 
-run() { python -u prism.py --config config.wulver.json "$@" --family "$FAMILY" --member "$K"; }
+run() { python -u prism.py --config "$PRISM_CONFIG" "$@" --family "$FAMILY" --member "$K"; }
 run train-mace
 run benchmark-mace

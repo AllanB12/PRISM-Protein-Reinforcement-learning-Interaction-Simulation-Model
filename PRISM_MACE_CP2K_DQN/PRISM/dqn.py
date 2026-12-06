@@ -22,6 +22,9 @@ class QNetwork(nn.Module):
 
 def policy_from_checkpoint(path: str | Path, config: dict):
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    if int(ckpt.get("obs_size", OBS_SIZE)) != OBS_SIZE:
+        raise ValueError(f"{path} was trained on {ckpt['obs_size']} features; this code uses "
+                         f"{OBS_SIZE}. Retrain with train-dqn.")
     net = QNetwork(int(ckpt["width"]))
     net.load_state_dict(ckpt["state_dict"])
     device = resolve_device(config["device"])
@@ -32,24 +35,57 @@ def policy_from_checkpoint(path: str | Path, config: dict):
             x = torch.from_numpy(np.asarray(observation, dtype=np.float32)).to(device)
             return int(net(x).argmax().item())
 
-    choose.name = "dqn"
+    choose.name = Path(path).stem
     return choose
 
 
-def save_transitions(path: str | Path, transitions):
+def save_transitions(path: str | Path, transitions, **extras):
+    """extras: per-transition arrays such as mse, unsafe, step, traj (see prism.collect)."""
     if not transitions:
         raise ValueError("Cannot save empty transition set")
     s, a, r, s2, done = zip(*transitions)
+    for key, values in extras.items():
+        if len(values) != len(s):
+            raise ValueError(f"extra '{key}' has {len(values)} entries for {len(s)} transitions")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, s=np.asarray(s, dtype=np.float32),
                         a=np.asarray(a, dtype=np.int64), r=np.asarray(r, dtype=np.float32),
-                        s2=np.asarray(s2, dtype=np.float32), done=np.asarray(done, dtype=np.float32))
+                        s2=np.asarray(s2, dtype=np.float32), done=np.asarray(done, dtype=np.float32),
+                        **{k: np.asarray(v) for k, v in extras.items()})
 
 
-def load_transitions(path: str | Path, device):
-    with np.load(path, allow_pickle=False) as data:
-        s, a, r, s2, done = (torch.as_tensor(data[k].copy(), device=device) for k in
-                             ("s", "a", "r", "s2", "done"))
+def read_arrays(paths) -> dict[str, np.ndarray]:
+    """Concatenate one or more transition files (e.g. collection shards)."""
+    paths = [paths] if isinstance(paths, (str, Path)) else list(paths)
+    if not paths:
+        raise FileNotFoundError("No transition files given")
+    parts = []
+    for path in paths:
+        with np.load(path, allow_pickle=False) as data:
+            parts.append({k: data[k].copy() for k in data.files})
+    keys = set.intersection(*(set(p) for p in parts))
+    return {k: np.concatenate([p[k] for p in parts]) for k in keys}
+
+
+def recompute_rewards(arrays: dict, config: dict) -> np.ndarray:
+    """Rewards under config["reward"] from the stored raw ingredients (same formula as
+    engines.reward). Lets one set of DFT-audited data serve every cost weight in a sweep."""
+    c = config["reward"]
+    mse = arrays["mse"] / float(c["mse_scale"])
+    if c.get("mse_clip") is not None:
+        mse = np.minimum(mse, float(c["mse_clip"]))
+    a = arrays["a"]
+    error = np.where(a == 1, 0.0, mse)
+    cost = np.where(a == 1, float(c["dft_cost"]), float(c["mlff_cost"]))
+    return (-float(c["precision_weight"]) * error - float(c["cost_weight"]) * cost
+            - float(c["instability_weight"]) * arrays["unsafe"].astype(float)).astype(np.float32)
+
+
+def load_transitions(paths, device, config: dict | None = None):
+    data = read_arrays(paths)
+    if config is not None and "mse" in data and "unsafe" in data:
+        data["r"] = recompute_rewards(data, config)
+    s, a, r, s2, done = (torch.as_tensor(data[k], device=device) for k in ("s", "a", "r", "s2", "done"))
     if s.ndim != 2 or s.shape[1] != OBS_SIZE or s2.shape != s.shape or len(a) != len(s):
         raise ValueError(f"Wrong transition shapes in {path}")
     if not torch.isfinite(s).all() or not torch.isfinite(r).all():
@@ -57,7 +93,7 @@ def load_transitions(path: str | Path, device):
     return s, a.long(), r.float(), s2, done.float()
 
 
-def train(config: dict, train_path: Path, valid_path: Path, destination: Path):
+def train(config: dict, train_path, valid_path, destination: Path):
     """Double-DQN fitted to audited transitions; validation molecules are unseen.
 
     This is OFFLINE DQN. It is not proof that the resulting policy is safe or
@@ -68,8 +104,8 @@ def train(config: dict, train_path: Path, valid_path: Path, destination: Path):
     seed = int(config["seed"])
     np.random.seed(seed)
     torch.manual_seed(seed)
-    dataset = load_transitions(train_path, device)
-    validation = load_transitions(valid_path, device)
+    dataset = load_transitions(train_path, device, config)
+    validation = load_transitions(valid_path, device, config)
     if len(dataset[0]) < 2 or len(validation[0]) < 1:
         raise ValueError("Not enough replay transitions")
     width = int(c["hidden_width"])
