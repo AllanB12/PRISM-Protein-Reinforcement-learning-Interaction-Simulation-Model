@@ -23,12 +23,13 @@ import matplotlib.pyplot as plt  # noqa: E402
 # Reference categorical palette, fixed slot order (validated: CVD and normal-vision separation
 # pass; three slots are below 3:1 on white, so every line is also direct-labelled, has its own
 # marker shape, and the numbers ship as tables).
-LABEL_AT = {"uncertainty": 0.62, "threshold": 0.55, "random": 0.75, "oracle": 0.88}  # stagger direct labels
-METHODS = {   # family -> (label, color, marker)
+LABEL_AT = {"uncertainty": 0.62, "regressor": 0.12, "random": 0.75, "oracle": 0.88}  # stagger direct labels
+METHODS = {   # family -> (label, color, marker); color None = tables only (keeps plots to 4 series)
     "dqn": ("RL agent (DQN)", "#257de0", "o"),
     "uncertainty": ("Uncertainty threshold (on-the-fly)", "#f47230", "s"),
-    "threshold": ("Force threshold", "#00b894", "^"),
+    "regressor": ("Supervised error predictor", "#00b894", "^"),
     "random": ("Random", "#f2a600", "D"),
+    "threshold": ("Force threshold", None, None),
 }
 REFERENCE_GRAY = "#8a8a8a"
 TEXT, TEXT_2, GRID = "#1f1f1f", "#5c5c5c", "#e6e6e6"
@@ -78,7 +79,7 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
                     color=TEXT_2, fontsize=9, ha="right")
     for family, (label, color, marker) in METHODS.items():
         pts = curve(rows, family, key)
-        if not len(pts):
+        if not len(pts) or color is None:
             continue
         style = dict(color=color, marker=marker, ms=6, mec="white", mew=1.2, zorder=3, label=label)
         if family == "dqn":   # separate agents (one per cost weight): points, not a fitted line
@@ -104,7 +105,7 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
         else:
             ax.plot(pts[:, 0] * 100, pts[:, 1], lw=2, **style)
             x, y = label_point(pts, LABEL_AT[family])
-            below = family == "uncertainty"   # above it sit the RL agents' labels
+            below = family in ("uncertainty", "regressor")   # above them sit the RL agents' labels
             ax.annotate(label.split(" (")[0], (x * 100, y), xytext=(8, -16) if below else (6, 6),
                         textcoords="offset points", fontsize=9, color=TEXT)
     if mlff:
@@ -223,10 +224,19 @@ def main():
                   "RL minus uncertainty (95% CI)": "{:+.4f} [{:+.4f}, {:+.4f}]".format(
                       c["rmse_difference"], *c["rmse_difference_ci95"]),
                   "gap to oracle closed": None if c["gap_to_oracle_closed"] is None else round(c["gap_to_oracle_closed"], 3),
+                  "supervised predictor RMSE": round(c["regressor_force_rmse"], 4) if "regressor_force_rmse" in c else None,
+                  "RL minus predictor (95% CI)": "{:+.4f} [{:+.4f}, {:+.4f}]".format(
+                      c["rl_minus_regressor"], *c["rl_minus_regressor_ci95"]) if "rl_minus_regressor" in c else None,
                   "RL bad steps": round(c["dqn_bad_steps"], 4), "uncertainty bad steps": round(c["uncertainty_bad_steps"], 4)}
                  for c in replay.get("comparisons", [])]
         report.append(write_table(heads, args.out / "head_to_head",
-                                  "RL agent vs. uncertainty threshold at the same DFT budget (negative = RL better)"))
+                                  "RL agent vs. baselines at the same DFT budget (negative = RL better)"))
+        pooled = [{"RL agent vs.": METHODS[name][0], "budgets": pc["budgets"],
+                   "mean RMSE difference, 95% CI": "[{:+.4f}, {:+.4f}]".format(*pc["mean_rmse_difference_ci95"]),
+                   "p (RL not better)": round(pc["p_dqn_not_better"], 4)}
+                  for name, pc in replay.get("pooled_comparison", {}).items()]
+        report.append(write_table(pooled, args.out / "pooled_comparison",
+                                  "Mean difference over all matched budgets (paired trajectory bootstrap)"))
 
     summary = closed_loop(args.results, args.out)
     if summary:

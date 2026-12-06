@@ -131,6 +131,7 @@ def policy_by_name(spec: str, cfg: dict, family: str, *, seed: int):
       uncertainty[:U]     DFT when the largest per-atom ensemble spread exceeds U eV/A;
                           the on-the-fly / FLARE-style decision rule (without retraining)
       dqn[:W]             trained agent; W selects dqn_cw<W>.pt from a cost-weight sweep
+      regressor:R         supervised baseline: DFT when the predicted force RMSE exceeds R eV/A
     """
     from engines import IDX_FORCE_MAX, IDX_UNC_MAX, UNC_SCALE
     kind, _, value = spec.partition(":")
@@ -162,6 +163,16 @@ def policy_by_name(spec: str, cfg: dict, family: str, *, seed: int):
         tau = float(value) if value else float(cfg["rl"]["uncertainty_threshold_eV_A"])
         def choose(obs, _forces):
             return int(obs[IDX_UNC_MAX] * UNC_SCALE > tau)
+    elif kind == "regressor":
+        from dqn import error_model_from_checkpoint
+        filename = Path(cfg["output_dir"]) / family / "error_model.pt"
+        if not filename.is_file():
+            raise FileNotFoundError(f"Missing {filename}; run train-regressor")
+        if not value:
+            raise ValueError("regressor needs a threshold, e.g. regressor:0.4 (predicted RMSE, eV/A)")
+        predict, tau = error_model_from_checkpoint(filename, cfg), float(value)
+        def choose(obs, _forces):
+            return int(predict(obs) > tau)
     else:
         raise ValueError(f"Unknown policy: {spec}")
     choose.name = spec
@@ -331,6 +342,17 @@ def train_dqn(cfg: dict, family: str, cost_weight: float | None = None):
     print("Held-out Bellman loss is a diagnostic, NOT evidence of better online MD.")
 
 
+def train_regressor(cfg: dict, family: str):
+    from dqn import train_error_model
+    folder = Path(cfg["output_dir"]) / family
+    train_files, valid_files = transition_files(cfg, family, "train"), transition_files(cfg, family, "valid")
+    if not train_files or not valid_files:
+        raise FileNotFoundError(f"No train/valid transitions under {folder}; run collect first")
+    report = train_error_model(cfg, train_files, valid_files, folder / "error_model.pt")
+    (folder / "error_model_training.json").write_text(json.dumps(report, indent=2))
+    print({key: val for key, val in report.items() if key != "history"})
+
+
 def replay_eval(cfg: dict, family: str):
     """Offline comparison of decision rules on the fully audited held-out test trajectories.
 
@@ -364,6 +386,12 @@ def replay_eval(cfg: dict, family: str):
     specs += ["dqn:" + p.stem[len("dqn_cw"):] for p in sorted(folder.glob("dqn_cw*.pt"))]
     if (folder / "dqn.pt").is_file():
         specs.append("dqn")
+    predictor = None
+    if (folder / "error_model.pt").is_file():
+        from dqn import error_model_from_checkpoint
+        predictor = error_model_from_checkpoint(folder / "error_model.pt", cpu)
+        predicted = predictor.many(s)
+        specs += [f"regressor:{v:.6g}" for v in np.unique(np.quantile(predicted, quantiles))]
     oracle = [("oracle", float(v)) for v in np.unique(np.quantile(rmse, quantiles))]
 
     # Uncertainty over held-out molecules: bootstrap whole trajectories (steps within one
@@ -419,7 +447,27 @@ def replay_eval(cfg: dict, family: str):
     # the oracle that call DFT on the same fraction of steps. The threshold is set from the test
     # set's own uncertainty distribution, which if anything favours the baseline.
     unc = s[:, IDX_UNC_MAX] * UNC_SCALE
-    comparisons = []
+
+    def matched(kind, f, lo, hi):
+        """Threshold of a rule whose inputs depend on its own past calls (last observed error),
+        found by bisection so that its DFT fraction on the test set matches f."""
+        best = None
+        for _ in range(16):
+            mid = 0.5 * (lo + hi)
+            spec = f"{kind}:{mid:.6g}"
+            if spec not in decisions:
+                decisions[spec] = replay(spec)
+            frac = float(decisions[spec].mean())
+            if best is None or abs(frac - f) < abs(best[1] - f):
+                best = (spec, frac)
+            if abs(frac - f) < 0.002:
+                break
+            lo, hi = (mid, hi) if frac > f else (lo, mid)
+        if best[0] not in {r["policy"] for r in rows}:
+            rows.append(score(best[0], decisions[best[0]]))
+        return best[0]
+
+    comparisons, pooled = [], {"uncertainty": [], "regressor": []}
     for r in [r for r in rows if r["family"] == "dqn" and 0.0 < r["dft_fraction"] < 1.0]:
         f = r["dft_fraction"]
         spec = f"uncertainty:{float(np.quantile(unc, 1.0 - f)):.6g}"
@@ -444,10 +492,32 @@ def replay_eval(cfg: dict, family: str):
             "dqn_bad_steps": r["bad_step_fraction"], "uncertainty_bad_steps": u_row["bad_step_fraction"],
             "bad_step_difference_ci95": ci(d_bad - u_bad),
         })
+        pooled["uncertainty"].append(d_rmse - u_rmse)
+        if predictor is not None:
+            spec_r = matched("regressor", f, float(predicted.min()) - 1.0, float(predicted.max()) + 1.0)
+            r_row = next(x for x in rows if x["policy"] == spec_r)
+            g_rmse, _, g_bad = resampled(decisions[spec_r])
+            comparisons[-1].update({
+                "regressor": spec_r, "regressor_dft_fraction": r_row["dft_fraction"],
+                "regressor_force_rmse": r_row["force_rmse_used_eV_A"],
+                "rl_minus_regressor": r["force_rmse_used_eV_A"] - r_row["force_rmse_used_eV_A"],
+                "rl_minus_regressor_ci95": ci(d_rmse - g_rmse),
+                "p_dqn_not_better_than_regressor": float(np.mean(d_rmse - g_rmse >= 0.0)),
+                "regressor_bad_steps": r_row["bad_step_fraction"],
+            })
+            pooled["regressor"].append(d_rmse - g_rmse)
+    # One summary over all matched budgets: the mean RMSE difference, with the same trajectory
+    # resamples at every budget so the correlation between budgets is respected.
+    pooled_comparison = {}
+    for name, diffs in pooled.items():
+        if diffs:
+            mean = np.mean(diffs, axis=0)
+            pooled_comparison[name] = {"budgets": len(diffs), "mean_rmse_difference_ci95": ci(mean),
+                                       "p_dqn_not_better": float(np.mean(mean >= 0.0))}
     report = {"family": family, "files": [str(f) for f in files], "bad_step_rmse_eV_A": bad,
               "note": "Decisions replayed on fixed, fully audited held-out trajectories. "
                       "95% intervals: 2000 bootstrap resamples of whole trajectories.",
-              "rows": rows, "comparisons": comparisons}
+              "rows": rows, "comparisons": comparisons, "pooled_comparison": pooled_comparison}
     (folder / "replay_eval.json").write_text(json.dumps(report, indent=2))
     print(f"{'policy':<24}{'DFT frac':>10}{'RMSE used':>11}{'bad steps':>11}")
     for r in rows:
@@ -455,6 +525,9 @@ def replay_eval(cfg: dict, family: str):
     for c in comparisons:
         print(f"{c['dqn']} vs {c['uncertainty']} at {c['dqn_dft_fraction']:.1%} DFT: RMSE {c['dqn_force_rmse']:.4f} vs "
               f"{c['uncertainty_force_rmse']:.4f} (diff 95% CI {c['rmse_difference_ci95']}, oracle {c['oracle_force_rmse']:.4f})")
+    for name, pc in pooled_comparison.items():
+        print(f"RL minus {name}, mean over {pc['budgets']} budgets: 95% CI {pc['mean_rmse_difference_ci95']}, "
+              f"p(not better) {pc['p_dqn_not_better']:.3f}")
     print(f"{len(s)} steps on {n_traj} held-out trajectories -> {folder / 'replay_eval.json'}")
 
 
@@ -508,7 +581,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
     sub = ap.add_subparsers(dest="command", required=True)
-    for name in ("inspect", "prepare", "train-mace", "benchmark-mace", "collect", "train-dqn", "evaluate", "simulate",
+    for name in ("inspect", "prepare", "train-mace", "benchmark-mace", "collect", "train-dqn", "evaluate", "simulate", "train-regressor",
                  "replay-eval"):
         p = sub.add_parser(name)
         p.add_argument("--family", required=True, choices=("mdcath", "spice"))
@@ -544,6 +617,7 @@ def main():
     elif args.command == "train-dqn": train_dqn(cfg, args.family, args.cost_weight)
     elif args.command == "evaluate": evaluate(cfg, args.family, args.shard, args.num_shards)
     elif args.command == "replay-eval": replay_eval(cfg, args.family)
+    elif args.command == "train-regressor": train_regressor(cfg, args.family)
     elif args.command == "simulate":
         single_run(cfg, args.family, args.molecule, args.split, args.frame, args.policy,
                    args.steps or cfg["simulation"]["steps"], args.audit, cfg["seed"])

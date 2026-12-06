@@ -39,6 +39,84 @@ def policy_from_checkpoint(path: str | Path, config: dict):
     return choose
 
 
+class ErrorModel(nn.Module):
+    """Same network as QNetwork with one output: the cheap model's force RMSE at this step."""
+    def __init__(self, width: int = 128):
+        super().__init__()
+        self.layers = nn.Sequential(nn.Linear(OBS_SIZE, width), nn.ReLU(),
+                                    nn.Linear(width, width), nn.ReLU(), nn.Linear(width, 1))
+
+    def forward(self, x):
+        return self.layers(x).squeeze(-1)
+
+
+def train_error_model(config: dict, train_paths, valid_paths, destination: Path):
+    """Supervised baseline for the DQN: predict the per-step force error from the same
+    observation, on the same audited transitions, then call DFT when the prediction exceeds a
+    threshold. If RL only learned a better error predictor, this matches it."""
+    c = config["rl"]
+    device = resolve_device(config["device"])
+    seed = int(config["seed"])
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    def xy(paths):
+        d = read_arrays(paths)
+        if "mse" not in d:
+            raise ValueError("Transitions lack raw errors; re-collect with this version")
+        x = torch.as_tensor(d["s"], dtype=torch.float32, device=device)
+        y = torch.as_tensor(np.sqrt(np.maximum(d["mse"], 0.0)), dtype=torch.float32, device=device)
+        return x, y
+
+    (x, y), (vx, vy) = xy(train_paths), xy(valid_paths)
+    width = int(c["hidden_width"])
+    net = ErrorModel(width).to(device)
+    optimizer = torch.optim.Adam(net.parameters(), lr=float(c.get("regressor_learning_rate", 1e-3)))
+    loss_func = nn.MSELoss()
+    best, history = float("inf"), []
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    for update in range(1, int(c["gradient_updates"]) + 1):
+        net.train()
+        idx = torch.randint(len(x), (int(c["batch_size"]),), device=device)
+        loss = loss_func(net(x[idx]), y[idx])
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        if update % int(c["validate_every"]) == 0:
+            net.eval()
+            with torch.no_grad():
+                score = float(loss_func(net(vx), vy))
+            history.append({"update": update, "valid_mse": score})
+            if score < best:   # a fixed target, unlike the Bellman loss, so the minimum is meaningful
+                best = score
+                torch.save({"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                            "width": width, "obs_size": OBS_SIZE}, destination)
+    with torch.no_grad():
+        constant = float(loss_func(torch.full_like(vy, float(y.mean())), vy))
+    return {"best_valid_mse": best, "valid_mse_predicting_train_mean": constant,
+            "train_samples": len(x), "valid_samples": len(vx), "history": history}
+
+
+def error_model_from_checkpoint(path: str | Path, config: dict):
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    if int(ckpt.get("obs_size", OBS_SIZE)) != OBS_SIZE:
+        raise ValueError(f"{path} was trained on {ckpt['obs_size']} features; retrain with train-regressor.")
+    net = ErrorModel(int(ckpt["width"]))
+    net.load_state_dict(ckpt["state_dict"])
+    net.eval()
+
+    def predict(observation):
+        with torch.no_grad():
+            return float(net(torch.as_tensor(np.asarray(observation, dtype=np.float32))))
+
+    def predict_many(observations):
+        with torch.no_grad():
+            return net(torch.as_tensor(np.asarray(observations, dtype=np.float32))).numpy()
+
+    predict.many = predict_many
+    return predict
+
+
 def save_transitions(path: str | Path, transitions, **extras):
     """extras: per-transition arrays such as mse, unsafe, step, traj (see prism.collect)."""
     if not transitions:

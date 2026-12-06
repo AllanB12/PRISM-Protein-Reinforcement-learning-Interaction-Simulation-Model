@@ -170,6 +170,21 @@ class ReplayTests(unittest.TestCase):
                 self.assertAlmostEqual(c["dqn_dft_fraction"], c["uncertainty_dft_fraction"], delta=0.02)
                 self.assertLessEqual(c["oracle_force_rmse"], c["uncertainty_force_rmse"] + 1e-9)
 
+            # Supervised baseline: same data, predicts the error; then joins the replay.
+            prism.train_regressor(cfg, "spice")
+            fit = json.loads((Path(tmp) / "spice" / "error_model_training.json").read_text())
+            self.assertLess(fit["best_valid_mse"], fit["valid_mse_predicting_train_mean"])
+            prism.replay_eval(cfg, "spice")
+            report = json.loads((Path(tmp) / "spice" / "replay_eval.json").read_text())
+            reg = [r for r in report["rows"] if r["family"] == "regressor"]
+            self.assertTrue(reg)
+            best = min(reg, key=lambda r: abs(r["dft_fraction"] - 0.5))   # learns what uncertainty shows
+            self.assertLess(best["force_rmse_used_eV_A"], by["random:0.5"]["force_rmse_used_eV_A"])
+            for c in report["comparisons"]:
+                self.assertAlmostEqual(c["dqn_dft_fraction"], c["regressor_dft_fraction"], delta=0.03)
+            if report["comparisons"]:
+                self.assertEqual(set(report["pooled_comparison"]), {"uncertainty", "regressor"})
+
     def test_fixed_length_training_keeps_last_network(self):
         import prism
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,6 +219,8 @@ class ReplayTests(unittest.TestCase):
         self.assertAlmostEqual(frac, 0.2, delta=0.04)
         with self.assertRaises(FileNotFoundError):
             prism.policy_by_name("dqn:0.1", cfg, "spice", seed=0)
+        with self.assertRaises(FileNotFoundError):
+            prism.policy_by_name("regressor:0.3", cfg, "spice", seed=0)
 
 
 if __name__ == "__main__":
