@@ -21,9 +21,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 # Reference categorical palette, fixed slot order (validated: CVD and normal-vision separation
-# pass; three slots are below 3:1 on white, so every line is also direct-labelled, has its own
-# marker shape, and the numbers ship as tables).
-LABEL_AT = {"uncertainty": 0.62, "regressor": 0.12, "random": 0.75, "oracle": 0.88}  # stagger direct labels
+# pass; three slots are below 3:1 on white, so every series has its own marker shape and a legend
+# entry, and the numbers ship as tables). Inline curve names collided with the RL agents' labels.
 METHODS = {   # family -> (label, color, marker); color None = tables only (keeps plots to 4 series)
     "dqn": ("RL agent (DQN)", "#257de0", "o"),
     "uncertainty": ("Uncertainty threshold (on-the-fly)", "#f47230", "s"),
@@ -56,10 +55,6 @@ def curve(rows, family, key, ends=True):
     return np.array(sorted(pts)) if pts else np.empty((0, 2))
 
 
-def label_point(pts, target):
-    return pts[np.argmin(np.abs(pts[:, 0] - target))]
-
-
 def best_within(rows, family, key, budget):
     """Lowest error any setting of this rule reaches while using at most `budget` DFT.
     A step function, not interpolation: only operating points that were actually run."""
@@ -67,16 +62,14 @@ def best_within(rows, family, key, budget):
     return min(vals) if vals else None
 
 
-def pareto_figure(rows, key, ylabel, title, out: Path):
+def pareto_figure(rows, key, ylabel, title, out: Path, label_below=100.0):
+    """label_below: λ labels only for agents under this DFT %, where the curves are apart."""
     fig, ax = plt.subplots(figsize=(7.2, 4.6))
     mlff = next((r for r in rows if r["policy"] == "always-mlff"), None)
     oracle = curve(rows, "oracle", key)
     if len(oracle):
         ax.plot(oracle[:, 0] * 100, oracle[:, 1], color=REFERENCE_GRAY, lw=1.5, ls="--", zorder=1,
                 label="Oracle (knows true error)")
-        x, y = label_point(oracle, LABEL_AT["oracle"])
-        ax.annotate("Oracle", (x * 100, y), xytext=(-8, -14), textcoords="offset points",
-                    color=TEXT_2, fontsize=9, ha="right")
     for family, (label, color, marker) in METHODS.items():
         pts = curve(rows, family, key)
         if not len(pts) or color is None:
@@ -95,8 +88,8 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
             last = None
             for r in sorted((r for r in rows if r["family"] == "dqn"), key=lambda r: r["dft_fraction"]):
                 x, y = r["dft_fraction"] * 100, r[key]
-                if r["dft_fraction"] in (0.0, 1.0):
-                    continue   # same point as always-MACE / always-DFT; the table names them
+                if r["dft_fraction"] in (0.0, 1.0) or x > label_below:
+                    continue   # same point as always-MACE / always-DFT, or crowded; the table names them
                 if last and abs(x - last[0]) < 5 and abs(y - last[1]) < 0.05 * ymax:
                     continue   # would overlap the previous label; the table has every value
                 w = r["policy"].split(":", 1)[1] if ":" in r["policy"] else ""
@@ -104,13 +97,9 @@ def pareto_figure(rows, key, ylabel, title, out: Path):
                 last = (x, y)
         else:
             ax.plot(pts[:, 0] * 100, pts[:, 1], lw=2, **style)
-            x, y = label_point(pts, LABEL_AT[family])
-            below = family in ("uncertainty", "regressor")   # above them sit the RL agents' labels
-            ax.annotate(label.split(" (")[0], (x * 100, y), xytext=(8, -16) if below else (6, 6),
-                        textcoords="offset points", fontsize=9, color=TEXT)
     if mlff:
         ax.plot([0], [mlff[key]], marker="o", ms=8, color=REFERENCE_GRAY, mec="white", mew=1.2, zorder=4)
-        ax.annotate("always MACE", (0, mlff[key]), xytext=(8, -14), textcoords="offset points",
+        ax.annotate("always MACE", (0, mlff[key]), xytext=(4, 8), textcoords="offset points",
                     fontsize=8, color=TEXT_2)
     ax.set_xlabel("DFT calls (% of MD steps)")
     ax.set_ylabel(ylabel)
@@ -144,45 +133,121 @@ def pretty(policy: str) -> str:
     return f"{names.get(kind, kind)} ({value})" if value else names.get(kind, kind)
 
 
-def closed_loop(folder: Path, figs: Path):
+CLOSED_METRICS = (("force_rmse_eV_A", "Force error of forces used (RMSE, eV/Å)", "closed_loop_force.png"),
+                  ("positions_rmse_vs_dft_A", "Position RMSE vs. all-DFT trajectory (Å)", "closed_loop_positions.png"))
+
+
+def closed_loop(folder: Path, figs: Path, resamples: int = 5000):
+    """Closed-loop runs: each policy drove its own trajectory. Molecules missing any policy are
+    dropped so every point averages the same molecules; intervals resample whole molecules,
+    with the same resamples for every policy (paired)."""
     files = sorted(folder.glob("evaluation*.json"))
-    rows, seen = [], set()
+    runs = {}
     for r in (r for f in files for r in json.loads(f.read_text())):
-        if (r["policy"], r["molecule"]) not in seen:   # each batch re-runs the always-DFT reference
-            seen.add((r["policy"], r["molecule"]))
-            rows.append(r)
-    if not rows:
-        return None
-    by = {}
-    for r in rows:
-        by.setdefault(r["policy"], []).append(r)
+        runs.setdefault((r["policy"], r["molecule"]), r)   # each batch re-runs the always-DFT reference
+    if not runs:
+        return None, None
+    policies = sorted({p for p, _ in runs})
+    mols = sorted({m for p, m in runs if all((q, m) in runs for q in policies)})
+    if not mols:
+        return None, None
+    rng = np.random.default_rng(0)
+    boot = rng.integers(0, len(mols), (resamples, len(mols)))
+
+    def per_mol(policy, key):
+        return np.array([runs[(policy, m)][key] for m in mols], float)
+
+    def point(policy, key, idx=None):
+        """(DFT fraction, mean metric) on molecules idx (all if None); per-resample arrays if idx is 2-D."""
+        sel, steps, val = per_mol(policy, "dft_selected"), per_mol(policy, "steps"), per_mol(policy, key)
+        if idx is None:
+            return sel.sum() / steps.sum(), val.mean()
+        return sel[idx].sum(-1) / steps[idx].sum(-1), val[idx].mean(-1)
+
     summary = []
-    for policy, rs in by.items():
-        steps = sum(r["steps"] for r in rs)
-        summary.append({
-            "policy": policy, "molecules": len(rs),
-            "dft_fraction": round(sum(r["dft_selected"] for r in rs) / max(steps, 1), 4),
-            "positions_rmse_vs_dft_A": round(float(np.mean([r["positions_rmse_vs_dft_A"] for r in rs])), 4),
-            "force_rmse_eV_A": round(float(np.mean([r["force_rmse_eV_A"] for r in rs if r["force_rmse_eV_A"] is not None] or [np.nan])), 4),
-            "unstable_runs": sum(bool(r["unstable"]) for r in rs),
-        })
-    summary.sort(key=lambda r: r["dft_fraction"])
-    for key, xlabel, name in (("positions_rmse_vs_dft_A", "Position RMSE vs. all-DFT trajectory (Å)", "closed_loop_positions.png"),
-                              ("dft_fraction", "DFT calls (fraction of steps)", "closed_loop_dft.png")):
-        fig, ax = plt.subplots(figsize=(6.4, 0.5 * len(summary) + 1.2))
-        names = [pretty(r["policy"]) for r in summary]
-        colors = [METHODS.get(r["policy"].split(":")[0], (None, REFERENCE_GRAY))[1] for r in summary]
-        ax.set_axisbelow(True)
-        ax.barh(names, [r[key] for r in summary], color=colors, height=0.6, edgecolor="white", linewidth=2)
-        for i, r in enumerate(summary):
-            ax.annotate(f"{r[key]:.3g}", (r[key], i), xytext=(4, 0), textcoords="offset points",
-                        va="center", fontsize=9, color=TEXT)
-        ax.set_xlabel(xlabel)
-        ax.grid(axis="y", visible=False)
-        ax.set_title(f"Closed-loop runs on {summary[0]['molecules']} held-out molecules", loc="left", fontsize=12)
+    for p in policies:
+        f, _ = point(p, "force_rmse_eV_A")
+        row = {"policy": p, "molecules": len(mols), "dft_fraction": round(float(f), 4)}
+        for key, *_ in CLOSED_METRICS:
+            _, v = point(p, key)
+            _, b = point(p, key, boot)
+            row[key] = round(float(v), 4)
+            row[key + "_ci95"] = "[{:.4f}, {:.4f}]".format(*np.percentile(b, [2.5, 97.5]))
+        row["unstable_runs"] = int(per_mol(p, "unstable").sum())
+        summary.append(row)
+    summary.sort(key=lambda r: (r["dft_fraction"], r["policy"]))
+
+    family = lambda p: p.split(":")[0]
+    ends = [p for p in ("always-mlff", "always-dft") if p in policies]
+
+    def family_curve(fam, key, idx=None):
+        """Operating points of one rule, ends included, sorted by DFT fraction (per resample if idx)."""
+        pts = [point(p, key, idx) for p in policies if family(p) == fam] + [point(p, key, idx) for p in ends]
+        xs, ys = np.array([x for x, _ in pts]), np.array([y for _, y in pts])
+        order = np.argsort(xs, axis=0, kind="stable")
+        return np.take_along_axis(xs, order, 0), np.take_along_axis(ys, order, 0)
+
+    # RL minus each baseline at the RL agents' own DFT fractions, reading the baseline's error off
+    # its piecewise-linear cost-error curve (closed-loop budgets cannot be matched exactly).
+    agents = [p for p in policies if family(p) == "dqn"]
+    comparison = []
+    for base in ("uncertainty", "regressor"):
+        if not agents or not any(family(p) == base for p in policies):
+            continue
+        for key, *_ in CLOSED_METRICS:
+            def gap(idx):
+                xb, yb = family_curve(base, key, idx)
+                diffs = []
+                for a in agents:
+                    xa, ya = point(a, key, idx)
+                    if idx is None:
+                        diffs.append(ya - np.interp(xa, xb, yb) if 0 < xa < 1 else np.nan)
+                    else:
+                        diffs.append(np.array([ya[i] - np.interp(xa[i], xb[:, i], yb[:, i]) for i in range(len(idx))]))
+                return diffs
+            point_diffs, boot_diffs = gap(None), gap(boot)
+            used = [i for i, d in enumerate(point_diffs) if not np.isnan(d)]
+            mean_boot = np.mean([boot_diffs[i] for i in used], axis=0)
+            comparison.append({
+                "RL agent vs.": METHODS[base][0], "metric": key, "agents": len(used),
+                "mean difference": round(float(np.mean([point_diffs[i] for i in used])), 4),
+                "95% CI": "[{:+.4f}, {:+.4f}]".format(*np.percentile(mean_boot, [2.5, 97.5])),
+                "p (RL not better)": round(float(np.mean(mean_boot >= 0)), 4),
+            })
+
+    for key, ylabel, name in CLOSED_METRICS:
+        fig, ax = plt.subplots(figsize=(7.2, 4.6))
+        for fam, (label, color, marker) in METHODS.items():
+            if color is None or not any(family(p) == fam for p in policies):
+                continue
+            style = dict(color=color, marker=marker, mec="white", mew=1.2, zorder=3, label=label)
+            if fam == "dqn":
+                for a in agents:
+                    x, y = point(a, key)
+                    lo, hi = np.percentile(point(a, key, boot)[1], [2.5, 97.5])
+                    ax.plot([x * 100] * 2, [lo, hi], color=color, lw=1.5, zorder=2)
+                    ax.annotate(f"λ={a.split(':', 1)[1]}", (x * 100, lo), xytext=(0, -4), ha="center", va="top",
+                                textcoords="offset points", fontsize=8, color=TEXT)   # under the bar: clear of the curves
+                xs = [point(a, key)[0] * 100 for a in agents]
+                ys = [point(a, key)[1] for a in agents]
+                ax.plot(xs, ys, lw=0, ms=8, **style)
+            else:
+                xs, ys = family_curve(fam, key)
+                ax.plot(xs * 100, ys, lw=2, ms=6, **style)
+        if "always-mlff" in policies:
+            _, y = point("always-mlff", key)
+            ax.plot([0], [y], marker="o", ms=8, color=REFERENCE_GRAY, mec="white", mew=1.2, zorder=4)
+            ax.annotate("always MACE", (0, y), xytext=(4, 8), textcoords="offset points", fontsize=8, color=TEXT_2)
+        ax.set_xlabel("DFT calls (% of MD steps)")
+        ax.set_ylabel(ylabel)
+        ax.set_xlim(-2, 102)
+        ax.set_ylim(bottom=0)
+        ax.set_title(f"Closed loop: each rule drives its own trajectory ({len(mols)} held-out molecules)",
+                     loc="left", fontsize=12, color=TEXT)
+        ax.legend(loc="upper right", fontsize=9)
         fig.savefig(figs / name)
         plt.close(fig)
-    return summary
+    return summary, comparison
 
 
 def write_table(rows, stem: Path, title: str):
@@ -215,7 +280,7 @@ def main():
         pareto_figure(rows, "force_rmse_used_eV_A", "Force error of forces used (RMSE, eV/Å)",
                       "Accuracy vs. DFT budget", args.out / "pareto_force_error.png")
         pareto_figure(rows, "bad_step_fraction", f"Steps with error > {replay['bad_step_rmse_eV_A']} eV/Å (fraction)",
-                      "Large-error steps vs. DFT budget", args.out / "pareto_bad_steps.png")
+                      "Large-error steps vs. DFT budget", args.out / "pareto_bad_steps.png", label_below=50)
         report.append(write_table(budget_table(rows, "force_rmse_used_eV_A"), args.out / "budget_force_error",
                                   "Best force RMSE (eV/Å) reachable within a DFT budget"))
         report.append(write_table(budget_table(rows, "bad_step_fraction"), args.out / "budget_bad_steps",
@@ -242,9 +307,13 @@ def main():
         report.append(write_table(pooled, args.out / "pooled_comparison",
                                   "Mean difference over all matched budgets (paired trajectory bootstrap)"))
 
-    summary = closed_loop(args.results, args.out)
+    summary, comparison = closed_loop(args.results, args.out)
     if summary:
-        report.append(write_table(summary, args.out / "closed_loop", "Closed-loop runs"))
+        report.append(write_table(summary, args.out / "closed_loop",
+                                  "Closed-loop runs (95% CI: bootstrap over molecules)"))
+        report.append(write_table(comparison, args.out / "closed_loop_comparison",
+                                  "Closed loop: RL minus baseline at the RL agents' DFT fractions "
+                                  "(baseline interpolated along its cost-error curve; negative = RL better)"))
 
     members = sorted(args.results.glob("mace_benchmark_m*.json"))
     if members:
