@@ -2,7 +2,7 @@
 
 Reads what the Wulver jobs write under outputs/spice/ (replay_eval.json, evaluation*.json,
 mace_benchmark_m*.json, cp2k_benchmark.json); every input is optional, so it can run as soon
-as the first results exist. Writes PNGs (white background, for slides and the paper) plus
+as the first results exist. Writes PNGs (for slides) and PDFs (vector, for the paper) plus
 CSV and Markdown tables with the same numbers.
 
   python analysis/make_figures.py outputs/spice --out figures
@@ -108,6 +108,7 @@ def pareto_figure(rows, key, ylabel, title, out: Path, label_below=100.0):
     ax.set_title(title, loc="left", fontsize=12, color=TEXT)
     ax.legend(loc="upper right", fontsize=9)
     fig.savefig(out)
+    fig.savefig(out.with_suffix(".pdf"))   # vector copy for the paper
     plt.close(fig)
 
 
@@ -246,6 +247,7 @@ def closed_loop(folder: Path, figs: Path, resamples: int = 5000):
                      loc="left", fontsize=12, color=TEXT)
         ax.legend(loc="upper right", fontsize=9)
         fig.savefig(figs / name)
+        fig.savefig((figs / name).with_suffix(".pdf"))
         plt.close(fig)
     return summary, comparison
 
