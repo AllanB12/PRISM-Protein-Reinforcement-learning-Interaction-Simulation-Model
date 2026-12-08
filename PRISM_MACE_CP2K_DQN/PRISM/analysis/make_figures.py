@@ -252,6 +252,96 @@ def closed_loop(folder: Path, figs: Path, resamples: int = 5000):
     return summary, comparison
 
 
+def ranks(x):
+    """Average ranks (ties share their mean rank), for a Spearman correlation without scipy."""
+    x = np.asarray(x, float)
+    order = np.argsort(x, kind="stable")
+    r = np.empty(len(x))
+    r[order] = np.arange(len(x))
+    for v in np.unique(x):
+        r[x == v] = r[x == v].mean()
+    return r
+
+
+def spearman(x, y):
+    rx, ry = ranks(x), ranks(y)
+    return float(np.corrcoef(rx, ry)[0, 1]) if rx.std() and ry.std() else float("nan")
+
+
+def molecule_allocation(folder: Path, figs: Path, min_fraction: float = 0.05):
+    """Qualitative view of the closed-loop runs: on which molecules each rule spent its DFT calls.
+    Each RL agent using at least min_fraction DFT is paired with the uncertainty and predictor
+    settings whose closed-loop DFT rate is nearest. Molecules are numbered M1, M2, ... from the
+    largest MACE error (always-MACE trajectory vs CP2K) to the smallest."""
+    runs = {}
+    for r in (r for f in sorted(folder.glob("evaluation*.json")) for r in json.loads(f.read_text())):
+        runs.setdefault((r["policy"], r["molecule"]), r)
+    policies = sorted({p for p, _ in runs})
+    if "always-mlff" not in policies:
+        return None, None
+    mols = sorted({m for p, m in runs if all((q, m) in runs for q in policies)},
+                  key=lambda m: -runs[("always-mlff", m)]["force_rmse_eV_A"])
+    rate = lambda p: sum(runs[(p, m)]["dft_selected"] for m in mols) / sum(runs[(p, m)]["steps"] for m in mols)
+    family = lambda p: p.split(":")[0]
+    groups = []
+    for a in sorted((p for p in policies if family(p) == "dqn" and rate(p) >= min_fraction), key=rate, reverse=True):
+        group = [a] + [min((p for p in policies if family(p) == fam), key=lambda p: abs(rate(p) - rate(a)))
+                       for fam in ("uncertainty", "regressor") if any(family(p) == fam for p in policies)]
+        groups.append(group)
+    if not groups:
+        return None, None
+
+    mace_err = [runs[("always-mlff", m)]["force_rmse_eV_A"] for m in mols]
+    cases = []
+    for i, m in enumerate(mols):
+        base = runs[("always-mlff", m)]
+        row = {"id": f"M{i + 1}", "spice_molecule": m.split("/")[-1], "atoms": base["atoms"],
+               "mace_force_rmse_eV_A": round(base["force_rmse_eV_A"], 3),
+               "mace_drift_A": round(base["positions_rmse_vs_dft_A"], 3)}
+        for p in (p for g in groups for p in g):
+            row[f"{p} DFT calls"] = runs[(p, m)]["dft_selected"]
+            row[f"{p} force RMSE"] = round(runs[(p, m)]["force_rmse_eV_A"], 3)
+        cases.append(row)
+    pattern = []
+    for p in sorted({p for g in groups for p in g} | {p for p in policies if family(p) in ("dqn", "uncertainty", "regressor")},
+                    key=lambda p: (family(p), rate(p))):
+        calls = [runs[(p, m)]["dft_selected"] for m in mols]
+        steps = [runs[(p, m)]["steps"] for m in mols]
+        pattern.append({"policy": p, "dft_percent": round(100 * rate(p), 1),
+                        "spearman(MACE error, DFT calls)": round(spearman(mace_err, calls), 2),
+                        "molecules with no DFT": sum(c == 0 for c in calls),
+                        "molecules partly DFT": sum(0 < c < s for c, s in zip(calls, steps)),
+                        "molecules all DFT": sum(c == s for c, s in zip(calls, steps))})
+
+    fig, axes = plt.subplots(len(groups), 1, figsize=(10, 2.7 * len(groups) + 0.9), sharex=True, squeeze=False)
+    x = np.arange(len(mols))
+    width = 0.8 / len(groups[0])
+    for ax, group in zip(axes[:, 0], groups):
+        for j, p in enumerate(group):
+            label, color, _ = METHODS[family(p)]
+            pct = [100 * runs[(p, m)]["dft_selected"] / runs[(p, m)]["steps"] for m in mols]
+            ax.bar(x + (j - (len(group) - 1) / 2) * width, pct, width, color=color, edgecolor="white",
+                   linewidth=1, label=label)
+        ax.set_ylim(0, 102)
+        ax.set_ylabel("DFT calls (% of steps)")
+        ax.grid(axis="x", visible=False)
+        rates = ", ".join(f"{METHODS[family(p)][0].split(' (')[0].lower()} {100 * rate(p):.0f}%" for p in group[1:])
+        ax.set_title(f"RL agent {pretty(group[0]).split('(')[1].rstrip(')')}: {100 * rate(group[0]):.0f}% DFT overall "
+                     f"(compared with {rates})", loc="left", fontsize=10, color=TEXT)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.01, 0.955), ncol=len(labels), fontsize=9)
+    ax = axes[-1, 0]
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"M{i + 1}\n{e:.2f}" for i, e in enumerate(mace_err)], fontsize=8)
+    ax.set_xlabel("Held-out molecule, sorted by MACE force error along its own trajectory (eV/Å, second line)")
+    fig.suptitle("Where each rule spent its DFT calls (closed loop)", x=0.01, y=1.0, ha="left", fontsize=12, color=TEXT)
+    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.savefig(figs / "molecule_allocation.png")
+    fig.savefig(figs / "molecule_allocation.pdf")
+    plt.close(fig)
+    return cases, pattern
+
+
 def write_table(rows, stem: Path, title: str):
     if not rows:
         return ""
@@ -316,6 +406,12 @@ def main():
         report.append(write_table(comparison, args.out / "closed_loop_comparison",
                                   "Closed loop: RL minus baseline at the RL agents' DFT fractions "
                                   "(baseline interpolated along its cost-error curve; negative = RL better)"))
+    cases, pattern = molecule_allocation(args.results, args.out)
+    if cases:
+        report.append(write_table(cases, args.out / "molecule_cases",
+                                  "Closed loop per molecule: DFT calls (of 200) and force RMSE for each rule"))
+        report.append(write_table(pattern, args.out / "allocation_pattern",
+                                  "How each rule spreads DFT over molecules"))
 
     members = sorted(args.results.glob("mace_benchmark_m*.json"))
     if members:
