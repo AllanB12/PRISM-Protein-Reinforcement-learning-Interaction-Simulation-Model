@@ -1,0 +1,12 @@
+langchain>=1.4
+langchain-ollama>=1.1  # local open-source models (default)
+pydantic>=2
+requests>=2.32  # Europe PMC and Semantic Scholar APIs (free)
+python-dotenv>=1.0
+chromadb>=1.5  # molecule property database (molecule_database.py)
+tokenizers>=0.22,<1.0  # ChromaDB embedding compatibility
+scholarly>=1.7  # free Google Scholar search
+bibtexparser<2  # scholarly is incompatible with bibtexparser 2.x
+h5py>=3.10  # scripts/build_training_data.py (mdCATH and SPICE are HDF5)
+huggingface_hub>=0.24  # scripts/build_training_data.py (mdCATH download)
+# Optional, paid: langchain-anthropic>=1.7 to use claude-* models

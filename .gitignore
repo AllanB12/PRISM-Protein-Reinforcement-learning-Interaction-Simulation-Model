@@ -1,0 +1,41 @@
+# Secrets - never commit (.env.example is the template that IS committed)
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Tests and tools
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Literature agent: local cache and generated reports
+.cache/
+output/
+# Reports written with --out in the project root (e.g. ethanol.json, ethanol.details.json)
+/*.json
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Simulation and molecule databases (data, not code)
+*.sqlite
+molecule_db/
+
+# Job logs and result summaries copied down from Wulver
+wulver_results/
+# Per-job config copies written by wulver/env.sh
+.config.wulver.*.json
