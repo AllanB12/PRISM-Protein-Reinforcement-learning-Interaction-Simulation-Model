@@ -1,0 +1,9 @@
+# Settings for the PRISM web UI (examples/app.py); read when Streamlit is started from the repo root.
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"   # no Deploy button
+
+[theme]
+base = "light"

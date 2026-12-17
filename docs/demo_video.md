@@ -7,7 +7,9 @@
 4. The benchmark results.
 5. What we found.
 
-The live part uses [`examples/demo.py`](../examples/demo.py). It types each question on screen, sends it through the orchestrator, and waits for you to press Enter before the next one.
+The live part can be recorded in either of two ways:
+- **Web UI (recommended):** [`examples/app.py`](../examples/app.py) opens in the browser. Each demo question is a button in the sidebar, and each answer is tagged with the component that produced it. The **Results** view shows the figures for Part 4, so no image viewer is needed.
+- **Terminal:** [`examples/demo.py`](../examples/demo.py) types each question on screen, sends it through the orchestrator, and waits for you to press Enter before the next one.
 
 ---
 
@@ -38,7 +40,17 @@ Run these from the repository folder in PowerShell.
    - Turn on Do Not Disturb so notifications don't appear.
    - Close other windows.
 
-5. **Have these files open in an image viewer, ready to show:**
+5. **If you're recording the web UI:** start it, and keep the terminal running in the background:
+   ```powershell
+   .venv\Scripts\streamlit run examples\app.py
+   ```
+   - The browser opens at http://localhost:8501. If the terminal asks for an email address, press Enter.
+   - Zoom the browser to 125% (Ctrl + =) so the text is readable in the video.
+   - Press F11 for full screen.
+   - Open **System status** in the sidebar: everything except "New simulations" should be green.
+   - Click **Clear conversation** before you start recording.
+
+6. **If you're recording the terminal, have these files open in an image viewer, ready to show:**
    - `docs\demo_architecture.png`
    - `wulver_results\figures\pareto_force_error.png`
    - `wulver_results\figures\closed_loop_force.png`
@@ -63,13 +75,17 @@ The narration text is a suggestion. Say it in your own words.
 
 > PRISM has one entry point, the orchestrator: a local language model that reads a question and sends it to one component. The LLM front end answers from two databases: molecule properties and simulation runs. The Literature Review Agent searches PubChem and the research literature and grades paper quality. The RL simulation agent runs MACE and CP2K DFT on the Wulver cluster, choosing at every step which one to use. Everything runs locally; no paid API is needed.
 
-### Part 3: Live demo (≈3 min). On screen: the terminal
+### Part 3: Live demo (≈3 min). On screen: the web UI or the terminal
 
-Start the demo:
-```powershell
-.venv\Scripts\python examples\demo.py
-```
-Press Enter for each question. Each entry below gives what to say, then what the answer should show; if it shows something else, re-record that question.
+- **Web UI:** click the sidebar buttons 1–7 in order.
+  - While an answer is being worked on, the status line shows which component was picked ("→ Literature Review Agent: working..."). Point this out once.
+  - You can also type your own question in the box at the bottom.
+- **Terminal:** run the demo, then press Enter for each question:
+  ```powershell
+  .venv\Scripts\python examples\demo.py
+  ```
+
+For both methods, each entry below gives what to say, then what the answer should show; if it shows something else, re-record that question.
 
 1. **"What are the boiling point and density of ethanol?"** (about 3 s)
    - Say: *"First, a simple question. The orchestrator sends it to the front end, which reads the molecule database the literature agent filled."*
@@ -104,6 +120,8 @@ Press Enter for each question. Each entry below gives what to say, then what the
 
 ### Part 4: Results (≈60 s). On screen: the figures
 
+In the web UI, switch to **Results**: the table and the two closed-loop figures are on one page. Under **Molecule explorer**, pick M2 to show the table behind question 3. The replay figure, `pareto_force_error.png`, is under "Replay results" at the bottom.
+
 - **`pareto_force_error.png`**
   > Each point is a decision rule at a different DFT budget. Lower is better. The RL agents, in blue, beat the uncertainty threshold, in orange, at every budget in replay on 71 molecules. They track a supervised error predictor, in green, almost exactly.
 
@@ -128,6 +146,8 @@ Press Enter for each question. Each entry below gives what to say, then what the
 | "No simulation runs" | Run step 2 above (`make_demo_db.py`) |
 | The paper search fails or is very slow | It needs internet. Google Scholar sometimes blocks automated search, but the other sources still work. Re-run, or skip question 6 with `--only 1 2 3 4 5 7` |
 | An answer has a wrong number | Re-record that question; answers are checked against the data, but the local model can still phrase things badly. Questions 3 and 5 report verdicts computed in code |
+| Web UI shows "Something went wrong" | Usually Ollama isn't running: start it, then ask again |
+| Web UI's Results view says "No results folder" | Unzip the results so that `wulver_results\figures` exists in the repository folder |
 | Text too small in the video | Increase the terminal font (Ctrl + = in Windows Terminal) |
 
 Other useful options:

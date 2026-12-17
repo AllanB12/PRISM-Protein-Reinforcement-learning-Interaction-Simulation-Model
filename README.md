@@ -238,7 +238,14 @@ CP2K stack and trained models, which are on Wulver; on a laptop it explains that
 .venv\Scripts\python examples\orchestrator_stub.py --chat          # several questions in a row
 .venv\Scripts\python examples\demo.py --warm                       # before recording a demo
 .venv\Scripts\python examples\demo.py                              # scripted demo, Enter = next question
+.venv\Scripts\streamlit run examples\app.py                       # web UI at http://localhost:8501
 ```
+
+The web UI (`examples/app.py`) has two views:
+- **Ask PRISM:** a chat with the orchestrator. Each answer is tagged with the component that produced it and how long it took. The demo questions are buttons in the sidebar.
+- **Results:** the closed-loop comparison table and figures, and a molecule explorer for M1–M19. These are read from `wulver_results/figures`, or from the folder set in `PRISM_RESULTS`.
+
+It runs locally, because it needs Ollama. `.streamlit/config.toml` sets the theme and turns off Streamlit's usage statistics.
 
 Recording guide, narration and shot list: [docs/demo_video.md](docs/demo_video.md).
 

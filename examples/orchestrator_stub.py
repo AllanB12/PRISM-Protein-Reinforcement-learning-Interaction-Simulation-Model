@@ -137,7 +137,11 @@ class Orchestrator:
         routed = self.route(question)
         if routed is None:
             return Routed("none", {}, "Please clarify your request.", time.perf_counter() - start)
-        name, args = routed
+        return self.run(question, *routed, start=start)
+
+    def run(self, question: str, name: str, args: dict, start: float | None = None) -> Routed:
+        """Run the component that route() picked (split from ask() so a UI can show the pick first)."""
+        start = time.perf_counter() if start is None else start
         result = self.tools[name].invoke(args)
         answer = result if name == "ask_llm" else self.chat.receive_result(question, result)
         self.history += [HumanMessage(question), AIMessage(f"(routed to {name})")]
