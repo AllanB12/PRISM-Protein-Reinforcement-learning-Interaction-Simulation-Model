@@ -25,19 +25,30 @@ from .data import SIMULATION_WARNINGS, RunNotFound, SimulationStore
 from .grounding import ungrounded_numbers
 
 SIMULATION_PROMPT = """\
-Simulation runs: a reinforcement-learning agent decides, at each molecular dynamics step, \
-whether to use a cheap force model or a more accurate (but 20x more expensive) learned \
-"high_proxy" model.
-- method: "cheap" or "high_proxy" (the model chosen at that step).
-- proxy_force_rmse_eV_per_A: error of the forces used at that step compared to the high_proxy \
-model, in eV/Å. It is 0 when high_proxy was used. Lower is better.
-- assumed_cost_units: 1 for a cheap step, 20 for a high_proxy step. Arbitrary units, not time.
-- unsafe: the simulation broke down (atoms closer than 0.45 Å, coordinates beyond 100 Å, or \
-non-finite values). A run stops at its first unsafe step.
-- reward: what the RL agent optimises: lower error and lower cost are rewarded, unsafe steps \
-are heavily penalised.
-- high_proxy_fraction: share of steps that used the expensive model (0.25 = 25%).
-If there are no runs for a molecule, say so and suggest running the RL simulation agent for it.
+Simulation runs: molecular dynamics of small molecules. At every step a decision rule (the \
+"policy") chooses which forces to use: MACE, a fast machine-learned force field, or CP2K DFT, \
+which is accurate but about 13-16 times slower per step. Every step was also checked against \
+CP2K, so the error of the forces used is known.
+Policies:
+- "always-dft": DFT at every step (the reference). "always-mlff": MACE only.
+- "dqn:<lambda>": the reinforcement-learning agent. Larger lambda makes DFT count as more \
+expensive, so the agent uses it less.
+- "uncertainty:<t>": calls DFT when the disagreement of the three MACE models exceeds t eV/Å. \
+This is the rule used by on-the-fly learning methods such as FLARE.
+- "regressor:<t>": a supervised network that predicts MACE's error; calls DFT above t eV/Å.
+Run summary fields:
+- case_id: M1-M19 label used in the paper (M1 = the molecule where MACE is least accurate).
+- dft_selected / dft_fraction: steps that used DFT, and their share (0.25 = 25%).
+- force_rmse_eV_A: error of the forces used compared with CP2K, in eV/Å (0 on DFT steps). \
+Lower is better.
+- positions_rmse_vs_dft_A: how far the atoms drifted from the always-DFT run, in Å (if present).
+- selected_wall_seconds: compute time of the forces actually used. audit_wall_seconds: extra \
+DFT time spent only to check accuracy; it is not part of the method's cost.
+- unstable: whether the simulation broke down.
+Step fields: action ("mlff" or "dft"), force_rmse_eV_A, uncertainty_max_eV_A (MACE ensemble \
+disagreement), reward, unsafe, timings.
+To compare rules on a molecule, use compare_rules_on_molecule. Give its "overall" line, then each operating point's "in_words" sentence as written (you may add a table of the numbers). Do not write your own comparisons of which rule was better or worse: the sentences are computed from the data. To find molecules where one rule beat another, check molecules one at a time with that tool.
+If there are no runs for a molecule, say so.
 """
 
 MOLECULE_PROMPT = """\
@@ -55,11 +66,12 @@ Rules:
 - Use only numbers that appear in tool results. Round sensibly and always give units.
 - If the data doesn't answer the question, say so.
 - Keep answers short and clear for someone who isn't an expert. Use a small table to compare.
-- Don't repeat the standard caveats about the proxy model; they are added automatically.
+- Don't repeat the standard caveats about the simulations; they are added automatically.
 """
 
 CAVEAT = "Note: " + " ".join(SIMULATION_WARNINGS)
-SIMULATION_TOOLS = {"list_simulation_runs", "get_simulation_run", "get_simulation_steps", "compare_simulation_runs"}
+SIMULATION_TOOLS = {"list_simulation_runs", "get_simulation_run", "get_simulation_steps", "compare_simulation_runs",
+                    "compare_rules_on_molecule"}
 
 
 @dataclass
@@ -91,28 +103,29 @@ def make_tools(store: SimulationStore | None, molecules=None) -> list:
                 return json.dumps({"error": str(e), "available_molecules": store.molecules()})
 
         @tool
-        def list_simulation_runs(molecule: str = "") -> str:
+        def list_simulation_runs(molecule: str = "", policy: str = "") -> str:
             """List simulation runs with their summary statistics, newest first.
 
             Args:
-                molecule: Optional molecule name to filter by, e.g. "ethanol" or "md17/aspirin".
-                    Leave empty to list every run.
+                molecule: Optional molecule to filter by: a paper label like "M2", or a SPICE id
+                    like "spice-024b61c4fb82". Leave empty to list every run.
+                policy: Optional decision rule to filter by: a family ("dqn", "uncertainty",
+                    "regressor", "always-dft", "always-mlff") or an exact policy like "dqn:0.3".
             """
-            runs = store.list_runs(molecule or None)
-            return json.dumps({"runs": runs, "available_molecules": store.molecules()}, ensure_ascii=False)
+            return json.dumps(store.overview(molecule or None, policy or None), ensure_ascii=False)
 
         @tool
         def get_simulation_run(run_id: int) -> str:
-            """Get one run's metadata (molecule, starting frame, source) and summary statistics."""
+            """Get one run's summary: molecule, policy, DFT use, force error, timing and stability."""
             return call(store.run_details, run_id)
 
         @tool
-        def get_simulation_steps(run_id: int, start: int = 1, end: int = 0) -> str:
-            """Get step-by-step records of a run: method, force error, cost, unsafe flag, reward.
+        def get_simulation_steps(run_id: int, start: int = 0, end: int = 0) -> str:
+            """Get step-by-step records of a run: action (mlff or dft), force error, MACE uncertainty, reward.
 
             Args:
                 run_id: The run to inspect.
-                start: First step to return (steps are numbered from 1).
+                start: First step to return (steps are numbered from 0).
                 end: Last step to return; 0 means up to the end (at most 50 steps per call).
             """
             return call(store.steps, run_id, start, end or None)
@@ -122,7 +135,19 @@ def make_tools(store: SimulationStore | None, molecules=None) -> list:
             """Compare the summary statistics of several runs side by side."""
             return call(store.compare, run_ids)
 
-        tools += [list_simulation_runs, get_simulation_run, get_simulation_steps, compare_simulation_runs]
+        @tool
+        def compare_rules_on_molecule(molecule: str) -> str:
+            """Compare the decision rules (RL agent, uncertainty threshold, supervised predictor) on one
+            molecule, grouped by similar DFT budget, with the most accurate rule already worked out.
+            Use this for any question about which rule did better on a molecule.
+
+            Args:
+                molecule: A paper label like "M2", or a SPICE id like "spice-024b61c4fb82".
+            """
+            return call(store.compare_rules, molecule)
+
+        tools += [list_simulation_runs, get_simulation_run, get_simulation_steps, compare_simulation_runs,
+                  compare_rules_on_molecule]
 
     if molecules is not None:
         @tool
@@ -168,7 +193,6 @@ class SimulationChat:
             raise ValueError("Give a simulation database, a molecule database, or both")
         self.llm = llm or make_llm(model, thinking=False)
         self.agent = create_agent(
-            #llm or make_llm(model, thinking=False),
             self.llm,
             tools=make_tools(store, molecules),
             system_prompt=system_prompt(store is not None, molecules is not None),
@@ -177,7 +201,6 @@ class SimulationChat:
         # so long conversations stay inside the local model's context window.
         self.history: list = []
         self.evidence: list[str] = []  # every tool result and user message so far, for grounding
-        
 
     def ask(self, question: str) -> Answer:
         self.evidence.append(question)

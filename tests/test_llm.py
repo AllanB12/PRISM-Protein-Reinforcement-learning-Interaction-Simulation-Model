@@ -21,49 +21,75 @@ def load(name, path):
     return module
 
 
-storage = load("prism_slim_storage", ROOT / "PRISM_MD17_MD22_Water_CUDA" / "PRISM_slim" / "storage.py")
-samples = load("make_sample_runs", ROOT / "scripts" / "make_sample_runs.py")
+storage = load("prism_rl_storage", ROOT / "PRISM_MACE_CP2K_DQN" / "PRISM" / "storage.py")
+
+
+def run(molecule, policy, n_steps, dft_steps=(), unsafe_at=None, **extra):
+    """A run as engines.simulate returns it: a summary plus per-step records."""
+    steps = [{"step": t, "action": "dft" if t in dft_steps else "mlff",
+              "force_mse_eV2_A2": 0.0 if t in dft_steps else 0.04, "force_rmse_eV_A": 0.0 if t in dft_steps else 0.2,
+              "reward": -0.1, "unsafe": t == unsafe_at, "mlff_seconds": 0.5, "selected_dft_seconds": 9.0 * (t in dft_steps),
+              "audit_dft_seconds": 9.0 * (t not in dft_steps), "uncertainty_max_eV_A": 0.3, "coordinates_A": [[0, 0, 0]]}
+             for t in range(n_steps)]
+    summary = {"molecule": molecule, "policy": policy, "atoms": 9, "seed": 1, "steps": n_steps, "audited": True,
+               "dft_selected": len(dft_steps), "force_rmse_eV_A": 0.2, "unstable": unsafe_at is not None,
+               "selected_wall_seconds": 100.0, "audit_wall_seconds": 900.0, "reference": "CP2K DFT", **extra}
+    return {"summary": summary, "steps": steps}
 
 
 @pytest.fixture
 def db(tmp_path):
     path = tmp_path / "runs.sqlite"
-    storage.store_run(path, {"molecule": "md17/ethanol", "frame": 0}, samples.synthetic_steps(seed=1, n_atoms=9))
-    storage.store_run(path, {"molecule": "water/water", "frame": 0},
-                      samples.synthetic_steps(seed=4, n_atoms=3, unsafe_at=22))
+    storage.record(path, run("spice/spice-024b61c4fb82", "dqn:0.3", 60, dft_steps=range(15), case_id="M2"))
+    storage.record(path, run("spice/spice-0452d27cef9d", "uncertainty:0.45", 22, unsafe_at=21, case_id="M7"))
     return path
 
 
-def test_summary_matches_storage_export_run(db, tmp_path):
-    store = SimulationStore(db)
-    for run_id in (1, 2):
-        reference = storage.export_run(db, run_id, tmp_path / "export.json")["summary"]
-        ours = store.summary(run_id)
-        for key, value in reference.items():
-            assert ours[key] == pytest.approx(value, abs=1e-6), key
+def test_summary_adds_dft_fraction_and_hides_detail_fields(db):
+    s = SimulationStore(db).summary(1)
+    assert s["dft_fraction"] == 0.25 and s["policy"] == "dqn:0.3" and s["case_id"] == "M2"
+    assert "seed" not in s and "reference" not in s
+    assert SimulationStore(db).run_details(1)["summary"]["seed"] == 1   # details keep everything
 
 
-def test_extra_statistics(db):
+def test_unstable_run(db):
     s = SimulationStore(db).summary(2)
-    assert s["unsafe"] and s["first_unsafe_step"] == 22 and s["steps"] == 22
+    assert s["unstable"] and s["steps"] == 22
 
 
 def test_molecule_name_matching():
     assert molecule_matches("md17/ethanol", "Ethanol")
     assert molecule_matches("md17/ethanol", "md17/ethanol")
     assert not molecule_matches("md17/ethanol", "methanol")
+    assert molecule_matches("spice/spice-024b61c4fb82", "m2", case_id="M2")
+    assert not molecule_matches("spice/spice-024b61c4fb82", "M2")
 
 
-def test_list_runs_filters_by_molecule_newest_first(db):
+def test_list_runs_filters_by_molecule_and_policy_newest_first(db):
     store = SimulationStore(db)
     assert [r["run_id"] for r in store.list_runs()] == [2, 1]
-    assert [r["run_id"] for r in store.list_runs("ethanol")] == [1]
+    assert [r["run_id"] for r in store.list_runs("M2")] == [1]
+    assert [r["run_id"] for r in store.list_runs("spice-0452d27cef9d")] == [2]
+    assert [r["run_id"] for r in store.list_runs(policy="dqn")] == [1]
+    assert [r["run_id"] for r in store.list_runs("M2", "uncertainty")] == []
+    assert [r["run_id"] for r in store.list_runs(policy="dqn,uncertainty,regressor")] == [2, 1]
+    assert [r["run_id"] for r in store.list_runs(policy="RL agent and supervised predictor")] == [1]
+    assert store.molecules() == ["M2 = spice/spice-024b61c4fb82", "M7 = spice/spice-0452d27cef9d"]
+
+
+def test_overview_summarises_when_too_many_runs(db, monkeypatch):
+    store = SimulationStore(db)
+    assert len(store.overview()["runs"]) == 2
+    monkeypatch.setattr("prism.llm.data.MAX_RUNS_PER_CALL", 1)
+    big = store.overview()
+    assert big["total_runs"] == 2 and "runs" not in big and big["policies"] == ["dqn:0.3", "uncertainty:0.45"]
 
 
 def test_steps_never_include_coordinates_and_are_capped(db, monkeypatch):
     store = SimulationStore(db)
     rows = store.steps(1)["steps"]
     assert rows and all("coordinates_A" not in r for r in rows)
+    assert rows[0]["step"] == 0 and rows[0]["action"] == "dft" and rows[20]["action"] == "mlff"
     monkeypatch.setattr("prism.llm.data.MAX_STEPS_PER_CALL", 5)
     result = store.steps(1)
     assert len(result["steps"]) == 5 and "note" in result
@@ -83,9 +109,11 @@ def test_store_is_read_only(db):
             conn.execute("DELETE FROM runs")
 
 
-def test_missing_database():
-    with pytest.raises(FileNotFoundError):
-        SimulationStore("does-not-exist.sqlite")
+def test_missing_database_has_no_runs():
+    store = SimulationStore("does-not-exist.sqlite")   # the front end can start before any simulation
+    assert store.list_runs() == [] and store.molecules() == []
+    with pytest.raises(RunNotFound):
+        store.run_details(1)
 
 
 @pytest.mark.parametrize("answer, ok", [
@@ -189,6 +217,25 @@ def test_molecule_tools():
 
 def test_tools_depend_on_available_data(db):
     assert {t.name for t in make_tools(SimulationStore(db))} == {
-        "list_simulation_runs", "get_simulation_run", "get_simulation_steps", "compare_simulation_runs"}
+        "list_simulation_runs", "get_simulation_run", "get_simulation_steps", "compare_simulation_runs",
+        "compare_rules_on_molecule"}
     with pytest.raises(ValueError):
         SimulationChat(None, None, llm=object())
+
+
+def test_compare_rules_groups_by_budget_and_picks_the_winner(tmp_path):
+    path = tmp_path / "runs.sqlite"
+    mol = "spice/spice-0452d27cef9d"
+    for policy, dft, err in (("always-mlff", (), 0.46), ("dqn:0.3", range(12), 0.25), ("uncertainty:0.45", range(10), 0.3),
+                             ("regressor:0.49", (), 0.46), ("dqn:0.2", range(40), 0.2), ("uncertainty:0.31", range(40), 0.1)):
+        r = run(mol, policy, 50, dft_steps=dft, case_id="M7")
+        r["summary"]["force_rmse_eV_A"] = err
+        storage.record(path, r)
+    result = SimulationStore(path).compare_rules("m7")
+    assert result["mace_only"]["force_rmse_eV_A"] == 0.46
+    first, second = result["operating_points"]
+    assert [r["policy"] for r in first["rules"]] == ["dqn:0.3", "uncertainty:0.45", "regressor:0.49"]
+    assert first["most_accurate"] == ["RL agent"] and first["fewest_dft_calls"] == ["supervised predictor"]
+    assert second["most_accurate"] == ["uncertainty threshold"]
+    with pytest.raises(RunNotFound):
+        SimulationStore(path).compare_rules("M99")

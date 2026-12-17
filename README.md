@@ -190,41 +190,57 @@ Confidence in the details file:
 A chat interface for exploring PRISM's data in plain language, using the local Qwen3 model.
 In the architecture diagram, this is the LLM reading both databases:
 
-- **Simulation Database:** the runs written by the RL simulation agent (`storage.store_run`
-  in `PRISM_slim/`).
+- **Simulation Database:** the runs written by the RL simulation agent
+  (`PRISM_MACE_CP2K_DQN/PRISM/storage.py`, file `PRISM_MACE_CP2K_DQN/PRISM/outputs/simulations.sqlite`).
 - **Molecule property database:** Allan's `molecule_database.py` (Chroma), filled by the
   Literature Review Agent. If you ask about a molecule that isn't stored yet, the chat looks
   it up through the Literature Review Agent (PubChem, about 10 seconds) and stores it.
 
 ```powershell
-# Interactive chat over real runs (the file written by `prism.py run --db runs.sqlite`)
-.venv\Scripts\python -m prism.llm --db runs.sqlite
+# Load the real closed-loop runs from Wulver (19 molecules x 11 decision rules, CP2K-checked)
+.venv\Scripts\python scripts\make_demo_db.py wulver_results\spice --cases wulver_results\figures\molecule_cases.csv
+#   add --runs <folder with outputs/spice/runs/eval*.sqlite from Wulver> for step-by-step records
+
+# Interactive chat over those runs
+.venv\Scripts\python -m prism.llm
 
 # One question
-.venv\Scripts\python -m prism.llm --db runs.sqlite --ask "Which run was the cheapest?"
-
-# No real runs yet? Create clearly labeled sample runs in the same format and try it
-.venv\Scripts\python scripts\make_sample_runs.py
-.venv\Scripts\python -m prism.llm --db sample_runs.sqlite
+.venv\Scripts\python -m prism.llm --ask "Compare the rules on molecule M2"
 ```
 
 Options: `--molecules PATH` (molecule database folder, default `molecule_db`),
 `--no-molecules`. The chat still works without a runs database, for molecule questions only.
 The first molecule lookup downloads Chroma's embedding model (about 80 MB).
 
-Example questions: "What runs do we have?", "Which aspirin run was more accurate, and what
-did it cost?", "Did anything go wrong in the water run? When?", "We ran a simulation of
-ethanol. How did it go, and what's its viscosity?", "What's the boiling point of toluene?"
+Example questions: "What simulation runs do you have?", "Compare how the RL agent, the
+uncertainty threshold and the supervised predictor did on molecule M2", "Did the uncertainty
+rule or the RL agent do better on M7?", "What's the boiling point of toluene?"
+Molecules can be named by the paper's labels (M1 = largest MACE error ... M19) or SPICE ids.
 
 How it works:
 
 | Part | Module | What it does |
 |---|---|---|
-| Data | `data.py` | Read-only access to the runs database. Computes the same summary as `storage.export_run` (a test checks they match), plus max force error, first unsafe step, method switches and mean reward. Never returns coordinates. Molecule names match with or without the dataset prefix (`ethanol` = `md17/ethanol`) |
+| Data | `data.py` | Read-only access to the runs database: run summaries plus DFT share, filters by molecule (label or SPICE id) and decision rule (also plain names such as "RL agent"), and per-molecule comparisons of the rules at matched DFT budgets with the winner computed in code. Never returns coordinates; more than 25 runs are summarised instead of listed |
 | Molecules | `prism/molecule_store.py` | Reads and writes the molecule property database; shared with the literature agent's `--store` |
-| Tools | `agent.py` | Simulation: `list_simulation_runs`, `get_simulation_run`, `get_simulation_steps` (up to 50 steps per call), `compare_simulation_runs`. Molecules: `list_stored_molecules`, `get_molecule_properties`, `research_molecule_properties` |
+| Tools | `agent.py` | Simulation: `list_simulation_runs`, `get_simulation_run`, `get_simulation_steps` (up to 50 steps per call), `compare_simulation_runs`, `compare_rules_on_molecule`. Molecules: `list_stored_molecules`, `get_molecule_properties`, `research_molecule_properties` |
 | Grounding | `grounding.py` | Every number in an answer must match the data it looked up (allowing for rounding and percentages). If not, the model is asked to rewrite once; numbers still unverified are flagged under the answer |
-| Caveats | `agent.py` | Whenever simulation data is used, the simulator's warnings (high method is an ML proxy, not DFT; costs are assumed units) are added by code, not left to the model |
+| Caveats | `agent.py` | Whenever simulation data is used, the caveats (errors are vs CP2K PBE while MACE learned wB97M; times are cluster wall-clock; short small-molecule runs) are added by code, not left to the model |
+
+## Orchestrator and demo (`examples/`)
+
+The orchestrator routes one question to the right component (LLM front end, Literature Review
+Agent, or RL Simulation Agent) and answers in plain language. New simulations need the MACE /
+CP2K stack and trained models, which are on Wulver; on a laptop it explains that instead of failing.
+
+```powershell
+.venv\Scripts\python examples\orchestrator_stub.py "What are the boiling point and density of ethanol?"
+.venv\Scripts\python examples\orchestrator_stub.py --chat          # several questions in a row
+.venv\Scripts\python examples\demo.py --warm                       # before recording a demo
+.venv\Scripts\python examples\demo.py                              # scripted demo, Enter = next question
+```
+
+Recording guide, narration and shot list: [docs/demo_video.md](docs/demo_video.md).
 
 The database's `search_similar` (cosine similarity between molecules) is **not** given to the
 chat yet. It compares values as text embeddings, so every molecule scores about 0.99 against

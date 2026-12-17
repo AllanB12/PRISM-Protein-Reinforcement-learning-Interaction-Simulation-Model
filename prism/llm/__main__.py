@@ -1,7 +1,8 @@
 """Chat with PRISM's simulation results and molecule properties.
 
-  python -m prism.llm --db runs.sqlite                       # interactive chat
-  python -m prism.llm --db runs.sqlite --ask "Which run was the cheapest?"
+  python -m prism.llm                                         # interactive chat
+  python -m prism.llm --ask "Compare the rules on molecule M2"
+  python -m prism.llm --db other.sqlite                       # another simulation database
 """
 
 import argparse
@@ -17,8 +18,9 @@ def main() -> None:
     from prism.molecule_store import DEFAULT_PATH
 
     parser = argparse.ArgumentParser(description="Ask questions about PRISM simulation runs and molecules.")
-    parser.add_argument("--db", type=Path, default=Path("runs.sqlite"),
-                        help="Simulation database written by the RL agent (default: runs.sqlite)")
+    default_db = Path(__file__).resolve().parents[2] / "PRISM_MACE_CP2K_DQN" / "PRISM" / "outputs" / "simulations.sqlite"
+    parser.add_argument("--db", type=Path, default=default_db,
+                        help="Simulation database written by the RL agent (default: the one prism.py simulate writes)")
     parser.add_argument("--molecules", type=Path, default=DEFAULT_PATH,
                         help="Molecule property database folder (default: molecule_db)")
     parser.add_argument("--no-molecules", action="store_true", help="Don't use the molecule property database")
@@ -31,12 +33,10 @@ def main() -> None:
     from .agent import SimulationChat
     from .data import SimulationStore
 
-    store = None
-    try:
-        store = SimulationStore(args.db)
-    except FileNotFoundError as e:
-        print(f"{e} (simulation questions unavailable). Run the RL simulation agent, or create sample data with: "
-              r".venv\Scripts\python scripts\make_sample_runs.py")
+    store = SimulationStore(args.db)
+    if not args.db.exists():
+        print(f"No simulation database at {args.db} yet (simulation questions will find no runs). Load the "
+              r"Wulver runs with: .venv\Scripts\python scripts\make_demo_db.py wulver_results\spice")
     molecules = None
     if not args.no_molecules:
         from prism.molecule_store import MoleculeStore
